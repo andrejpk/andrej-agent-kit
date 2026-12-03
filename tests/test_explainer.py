@@ -358,6 +358,46 @@ class PackageTests(unittest.TestCase):
                 else:
                     narration.return_value.generate.assert_called_once_with(force=False)
 
+    def test_manifest_places_cues_in_joined_video_and_marks_stale_helpers(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = Path(folder)
+            media = azure.work_directory(project) / "media"
+            records = {
+                "S1": [{"key": "intro", "start": 0, "seconds": 2, "estimated": True, "words_estimated": True,
+                        "cues": [{"phrase": "transfer", "offset": 0.5, "fired": 0.4, "lag": -0.1}]}],
+                "S2": [{"key": "retry", "start": 1.0, "seconds": 2, "estimated": True}],
+            }
+
+            def run(command, **kwargs):
+                if "-m" in command:
+                    scene = command[-1]
+                    clips = media / "videos" / "scenes" / "480p15"
+                    clips.mkdir(parents=True, exist_ok=True)
+                    (clips / f"{scene}.mp4").write_bytes(b"fake-render")
+                    (media / "narration").mkdir(exist_ok=True)
+                    (media / "narration" / f"{scene}.json").write_text(json.dumps(records[scene]), encoding="utf-8")
+                else:
+                    Path(command[-1]).write_bytes(b"fake-joined-output")
+                return subprocess.CompletedProcess(command, 0)
+
+            with patch.object(video, "require_media_tools"), patch.object(
+                video.importlib.util, "find_spec", return_value=object(),
+            ), patch.object(video, "scene_order", return_value=["S1", "S2"]), patch.object(
+                video, "Narration",
+            ), patch.object(video.subprocess, "run", side_effect=run), patch.object(
+                video, "has_audio", return_value=False,
+            ), patch.object(video, "probe_seconds", return_value=5.0), patch("sys.stdout", new=io.StringIO()) as out:
+                video.build(project, "low", True, False)
+            manifest = json.loads((media.parent / "out" / "build-480p15.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["scene_starts"], {"S1": 0.0, "S2": 5.0})
+            cue = manifest["timings"]["S1"][0]["cues"][0]
+            self.assertEqual((cue["video_spoken"], cue["video_fired"]), (0.5, 0.4))
+            stale = manifest["timings"]["S2"][0]
+            self.assertEqual(stale["video_start"], 6.0)
+            self.assertIsNone(stale["cues"])
+            self.assertIsNone(stale["words_estimated"])
+            self.assertEqual(out.getvalue().count("older copied explainer_kit.py"), 1)
+
     def test_failed_rebuild_invalidates_review_manifest(self):
         with tempfile.TemporaryDirectory() as folder:
             project = Path(folder)
@@ -691,6 +731,30 @@ class CueSyncTests(NarrationFixture):
             self.assertEqual(scene.cue("login"), scene._starts[4])
             with self.assertRaisesRegex(ValueError, "narration order"):
                 scene.cue("wait")
+
+    @unittest.skipUnless(importlib.util.find_spec("manim"), "Manim is not installed")
+    def test_at_records_spoken_offset_fired_time_and_lag(self):
+        with patch.dict(os.environ, ORIGINAL_ENV):
+            import explainer_kit
+
+        class Probe(explainer_kit.Narrated):
+            now = 2.0
+
+        self.write_script(segments={"intro": "Wait\u2014continue to the login screen."})
+        scene = object.__new__(Probe)
+        scene.narration = azure.Narration(self.project, silent=True)
+        scene._events, scene._pending_warnings, scene._cursor = [], [], 0
+        scene._t0 = scene._dur = scene._slide_start = 0.0
+        scene._spoken_on_slide = False
+        scene.say("intro")
+        scene.now = 2.0 + scene._starts[4] + 0.3
+        scene.at("login")
+        event = scene._events[0]
+        self.assertTrue(event["words_estimated"])
+        self.assertEqual(event["cues"], [{
+            "phrase": "login", "offset": round(scene._starts[4], 3),
+            "fired": round(scene.now, 3), "lag": 0.3,
+        }])
 
 
 class WorkspaceTests(unittest.TestCase):
