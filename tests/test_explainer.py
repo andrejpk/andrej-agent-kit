@@ -13,7 +13,7 @@ import sys
 import tempfile
 import unittest
 import urllib.error
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 from xml.etree import ElementTree as ET
@@ -787,26 +787,81 @@ class CliSpeechTests(NarrationFixture):
     def test_style_lint_flags_contrast_framing_but_not_plain_negation(self):
         flagged = {
             "inline": "Retries aren't a bug, they're a feature.",
-            "pair": "The goal isn't speed. It's trust.",
+            "curly": "The goal isn\u2019t speed, it\u2019s trust.",
+            "pair": "The goal isn\u2019t speed. It\u2019s trust.",
+            "but": "Not a delay, but a reset.",
             "foil": "Speed matters, not ceremony.",
+            "fragments": "No servers. No patches. No downtime.",
             "just": "The cache doesn't just store data.",
         }
         plain = {
             "timeout": "A timeout does not tell us whether the transfer failed.",
             "retry": "The bank returns the saved result instead of moving the money again.",
             "lock": "If the lock is not available, the worker waits. It tries again later.",
+            "only": "Only one worker owns the lock.",
+            "condition": "If the job isn't ready, it is put back in the queue.",
+            "also": "The cache stores not only data but also metadata.",
         }
         notes = video.lint_narration({**flagged, **plain})
         self.assertEqual({note.split(":")[0] for note in notes}, set(flagged))
         example = azure.Narration(SKILL / "examples" / "banking-transfer", silent=True)
-        self.assertEqual(video.lint_narration(example.segments), [])
+        self.assertEqual(video.lint_narration(example.segments, example.pauses), [])
 
-    def test_check_prints_style_notes(self):
-        self.write_script(segments={"intro": "It isn't a leap. It's a progression."})
+    def test_long_run_warning_clears_at_synthesis_pause_boundaries(self):
+        words = " ".join(["word"] * 20)
+        self.assertEqual(len(video.lint_narration({"run": f"{words} {words}."})), 1)
+        for text in (f"{words} [0.3] {words}.", f"{words}; {words}.", f"{words}? {words}."):
+            with self.subTest(text=text):
+                self.assertEqual(video.lint_narration({"run": text}), [])
+        self.assertEqual(len(video.lint_narration({"run": f"{words}; {words}."}, {";": 0})), 1)
+
+    def strict_cp1252(self):
+        return io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict")
+
+    def check_ready(self):
+        if not (3, 11) <= sys.version_info[:2] < (3, 14):
+            self.skipTest("check reports this Python as unsupported")
+        (self.project / "scenes.py").write_text("ORDER = ['S1']\nclass S1: pass\n", encoding="utf-8")
+        return patch.object(video.shutil, "which", return_value="tool"), patch.object(
+            video.importlib.util, "find_spec", return_value=object(),
+        )
+
+    def test_check_prints_style_notes_that_the_console_cannot_encode(self):
+        self.write_script(segments={"intro": "The label isn't \u6771\u4eac, it's \u5927\u962a."})
+        which, find_spec = self.check_ready()
+        output = self.strict_cp1252()
+        with which, find_spec, redirect_stdout(output):
+            self.assertEqual(video.check(self.project), 0)
+        output.flush()
+        self.assertIn("STYLE: intro: ", output.buffer.getvalue().decode("cp1252"))
+
+    def test_check_skips_style_when_prerequisites_are_missing_or_script_fails(self):
+        self.write_script(extra="raise RuntimeError('boom')\n")
+        which, find_spec = self.check_ready()
         output = io.StringIO()
-        with redirect_stdout(output):
-            video.check(self.project)
-        self.assertIn("STYLE: intro: ", output.getvalue())
+        with which, find_spec, redirect_stdout(output):
+            self.assertEqual(video.check(self.project), 0)
+        self.assertIn("narration style: skipped (RuntimeError: boom)", output.getvalue())
+        (self.project / "scenes.py").unlink()
+        output = io.StringIO()
+        with patch.object(video, "Narration") as narration, redirect_stdout(output):
+            self.assertEqual(video.check(self.project), 1)
+        narration.assert_not_called()
+        self.assertIn("narration style: skipped", output.getvalue())
+
+    def test_style_notes_never_stop_build(self):
+        for failure in (None, RuntimeError("lint bug")):
+            lint = patch.object(video, "lint_narration", side_effect=failure) if failure else nullcontext()
+            with self.subTest(failure=failure), lint, patch.object(video, "require_media_tools"), patch.object(
+                video.importlib.util, "find_spec", return_value=object(),
+            ), patch.object(video, "scene_order", return_value=["Scene1"]), patch.object(
+                video, "Narration",
+            ) as narration, patch.object(video.subprocess, "run") as run, redirect_stdout(self.strict_cp1252()):
+                narration.return_value.segments = {"intro": "The label isn't \u6771\u4eac, it's \u5927\u962a."}
+                narration.return_value.pauses = {}
+                run.return_value.returncode = 1
+                with self.assertRaisesRegex(RuntimeError, "Rendering Scene1 failed"):
+                    video.build(self.project, "low", True, False)
 
 
 class CueSyncTests(NarrationFixture):
