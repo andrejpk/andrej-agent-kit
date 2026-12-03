@@ -234,9 +234,63 @@ them after the build. Respond to each one rather than ignoring it:
   expected for every clip. In CLI mode, rebuild with `--force` to regenerate
   speech, and check the frames around that clip's cues if it persists.
 
-After a build, `<external-workspace>/out/build-<resolution>.json` lists every
-segment's start time (relative to its scene) and length. Review frames with
-a contact sheet, for example:
+### Build manifest
+
+Each build writes `<external-workspace>/out/build-<resolution>.json`. Times
+are seconds; `video_*` fields are positions in the joined video, and the
+others are relative to the scene or clip named below.
+
+```json
+{
+  "output": "banking-transfer-480p15-silent.mp4", "resolution": "480p15",
+  "silent": true, "duration": 137.6, "order": ["S1UncertainOutcome", "..."],
+  "scene_starts": {"S1UncertainOutcome": 0.0, "S2AtomicTransfer": 32.467},
+  "timings": {"S1UncertainOutcome": [{
+    "key": "lost_response", "start": 15.4, "seconds": 16.0, "video_start": 15.4,
+    "estimated": true, "words_estimated": true,
+    "cues": [{"phrase": "the response", "offset": 2.633, "fired": 18.467,
+              "lag": 0.433, "video_spoken": 18.033, "video_fired": 18.467}],
+    "warnings": []
+  }]}
+}
+```
+
+- `scene_starts`: where each scene begins in the joined video. Add it to
+  any scene-relative time, including the `@<seconds>` in pacing warnings.
+- Each `timings[scene]` entry is one `say()` segment: `start` (scene
+  time), `seconds` (clip length), and `video_start`. `estimated` means the
+  clip length is estimated (silent preview); `words_estimated` means its word
+  and cue times are estimated (silent preview or key mode).
+- Each `cues` entry is one `at()` call: `offset` is when the narrator starts
+  the phrase, relative to the clip; `fired` is the scene time the cued
+  visual started; `video_spoken` and `video_fired` are the same two moments
+  in the joined video. `lag` is `fired` minus spoken time: about `-0.1` (the
+  default lead) when on time, positive when the visual trails the words.
+- `warnings` (when present) lists that segment's pacing warnings.
+
+Per-word times are not copied into the manifest. For word-level work, such
+as captions, add `video_start` to each start time from
+`Narration.words(key)`, which returns `[word, clip seconds]` pairs.
+
+Use the manifest in review: list every cue with its lag, jump the player
+to a `video_spoken` time to check a beat, and extract stills just after
+cues fire to give a judge panel the moment each visual lands:
+
+```powershell
+$m = Get-Content "<external-workspace>\out\build-480p15.json" -Raw | ConvertFrom-Json
+$cues = foreach ($s in $m.order) { foreach ($e in $m.timings.$s) { $e.cues } }
+$cues | Format-Table video_spoken, lag, phrase
+$i = 0
+foreach ($c in $cues) {
+  $i++
+  ffmpeg -y -loglevel error -ss ($c.video_fired + 1) -i "<external-workspace>\out\$($m.output)" -frames:v 1 ("cue{0:D2}.png" -f $i)
+}
+```
+
+Silent previews estimate every time, so treat cue times from them as
+approximate; re-check lag after a CLI-mode narrated build.
+
+Review frames with a contact sheet, for example:
 
 ```powershell
 ffmpeg -i out.mp4 -vf "fps=1/5,scale=427:-1,tile=4x4" sheet%02d.png
