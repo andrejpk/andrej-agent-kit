@@ -9,7 +9,7 @@ from pathlib import Path
 
 from manim import *  # noqa: F403
 
-from azure_narration import Narration, norm
+from azure_narration import Narration, find_phrase
 
 # Longest a new slide should hold before narration starts (title typing plus a beat).
 PRE_ROLL = 2.0
@@ -170,7 +170,8 @@ class Narrated(Scene):
         self._dur = 0.0
         self._events = []
         self._pending_warnings: list[str] = []
-        self._words: list[tuple[str, float]] = []
+        self._words: list[str] = []
+        self._starts: list[float] = []
         self._cursor = 0
         self._last_cue = 0.0
         self._slide_start = 0.0
@@ -199,7 +200,9 @@ class Narrated(Scene):
         pre_roll = 0.0 if self._spoken_on_slide else self.now - self._slide_start
         self._t0 = self.now
         self._dur = self.narration.duration(key)
-        self._words = [(norm(w), float(t)) for w, t in self.narration.words(key)]
+        timed, measured = self.narration.timed_words(key)
+        self._words = [w for w, _ in timed]
+        self._starts = [float(t) for _, t in timed]
         self._cursor = 0
         self._last_cue = self._t0
         self._spoken_on_slide = True
@@ -211,6 +214,8 @@ class Narrated(Scene):
             event["warnings"] = self._pending_warnings
             self._pending_warnings = []
         self._events.append(event)
+        if not measured and not self.narration.silent:
+            self._warn(f"narration '{key}' has no valid Azure word timings; its cues use estimates")
         if pre_roll > PRE_ROLL:
             self._warn(f"{pre_roll:.1f}s of visuals before '{key}' starts speaking")
         if self.narration.has_audio(key):
@@ -218,18 +223,10 @@ class Narrated(Scene):
 
     def cue(self, phrase: str) -> float:
         """Clip-relative start of the next occurrence of phrase after the previous cue; advances past it."""
-        target = norm(phrase.replace(" ", ""))
-        if not target:
-            raise ValueError("Cue phrase must contain letters or digits")
-        for i in range(self._cursor, len(self._words)):
-            joined = ""
-            for j in range(i, len(self._words)):
-                joined += self._words[j][0]
-                if joined == target:
-                    self._cursor = j + 1
-                    return self._words[i][1]
-                if not target.startswith(joined):
-                    break
+        found = find_phrase(self._words, self._cursor, phrase)
+        if found:
+            self._cursor = found[1]
+            return self._starts[found[0]]
         key = self._events[-1]["key"] if self._events else None
         if key is None:
             raise ValueError(f"Cue {phrase!r} has no narration; call say() first")

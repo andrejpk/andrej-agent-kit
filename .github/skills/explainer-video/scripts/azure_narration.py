@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import importlib.metadata
 import json
 import math
@@ -12,6 +13,7 @@ import runpy
 import shutil
 import subprocess
 import sys
+import unicodedata
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -160,7 +162,12 @@ def synthesize_cli(endpoint: str, body: bytes) -> tuple[bytes, list[list]]:
 
             def on_word(event):
                 if event.boundary_type == speechsdk.SpeechSynthesisBoundaryType.Word:
-                    words.append([event.text, round(event.audio_offset / 1e7, 3)])
+                    span = getattr(event, "duration", None)
+                    words.append([
+                        event.text, round(event.audio_offset / 1e7, 3),
+                        round(span.total_seconds(), 3) if hasattr(span, "total_seconds") else 0.0,
+                        int(event.text_offset),
+                    ])
 
             synthesizer.synthesis_word_boundary.connect(on_word)
             result = synthesizer.speak_ssml_async(body.decode("utf-8")).get()
@@ -208,9 +215,51 @@ def spoken_parts(text: str, pauses: dict[str, float]) -> list[str | float]:
     return parts
 
 
-def norm(word: str) -> str:
-    """Lowercase letters and digits only, for matching cue phrases to spoken words."""
-    return re.sub(r"[^a-z0-9]", "", word.lower())
+APOSTROPHES = re.compile("['\u2018\u2019\u02bc]")
+NUMBER_SEPARATOR = re.compile(r"(?<=\d)[,.](?=\d)")
+WORD = re.compile(r"[^\W_]+")
+
+
+def tokens(text: str) -> list[str]:
+    """Case-folded words used to match cues to narration. Apostrophes and digit-group separators
+    join ("don't" -> dont, "10,000" -> 10000); spaces, hyphens, dashes, and other symbols separate."""
+    text = unicodedata.normalize("NFKC", text).casefold()
+    return WORD.findall(NUMBER_SEPARATOR.sub("", APOSTROPHES.sub("", text)))
+
+
+def spoken_tokens(text: str, pauses: dict[str, float]) -> list[str]:
+    return [w for part in spoken_parts(text, pauses) if isinstance(part, str) for w in tokens(part)]
+
+
+def _spelled(letters: list[str], k: int, word: str) -> int:
+    """Length of the single-letter run at letters[k:] that spells word (A P I / API), else 0."""
+    n = len(word)
+    if n < 2 or not word.isalpha() or k + n > len(letters):
+        return 0
+    run = letters[k:k + n]
+    return n if all(len(c) == 1 for c in run) and "".join(run) == word else 0
+
+
+def find_phrase(spoken: list[str], start: int, phrase: str) -> tuple[int, int] | None:
+    """(first, end) token indexes of the first match of phrase at or after start, or None.
+    Words match whole tokens only; an acronym also matches the same letters spelled out singly."""
+    target = tokens(phrase)
+    if not target:
+        raise ValueError("Cue phrase must contain letters or digits")
+    for first in range(start, len(spoken)):
+        i, j = first, 0
+        while j < len(target) and i < len(spoken):
+            if spoken[i] == target[j]:
+                i, j = i + 1, j + 1
+            elif n := _spelled(spoken, i, target[j]):
+                i, j = i + n, j + 1
+            elif n := _spelled(target, j, spoken[i]):
+                i, j = i + 1, j + n
+            else:
+                break
+        if j == len(target):
+            return first, i
+    return None
 
 
 def ssml(text: str, voice: str, language: str, rate: str, pauses: dict[str, float] | None = None) -> bytes:
@@ -222,16 +271,16 @@ def ssml(text: str, voice: str, language: str, rate: str, pauses: dict[str, floa
         if isinstance(part, float):
             last = ET.SubElement(prosody, "break", {"time": f"{round(part * 1000)}ms"})
         elif last is None:
-            prosody.text = (prosody.text or "") + part + " "
+            prosody.text = part
         else:
-            last.tail = " " + part + " "
+            last.tail = " " + part
     return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
 def estimate_words(parts: list[str | float], seconds: float) -> list[list]:
-    """Spread words over a clip by character weight, keeping explicit pauses; used without word timings."""
+    """Spread tokens over a clip by character weight, keeping explicit pauses; used without word timings."""
     pause_total = sum(p for p in parts if isinstance(p, float))
-    words = [w for p in parts if isinstance(p, str) for w in p.split()]
+    words = [w for p in parts if isinstance(p, str) for w in tokens(p)]
     weight = sum(len(w) + 1 for w in words) or 1
     speech = max(seconds - pause_total - 0.2, 0.1)
     out, t = [], 0.05
@@ -239,9 +288,67 @@ def estimate_words(parts: list[str | float], seconds: float) -> list[list]:
         if isinstance(part, float):
             t += part
             continue
-        for w in part.split():
+        for w in tokens(part):
             out.append([w, round(t, 3)])
             t += speech * (len(w) + 1) / weight
+    return out
+
+
+def _number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def align_words(events: list, expected: list[str]) -> list[list] | None:
+    """Map Azure word-boundary events [text, start, duration, text_offset] onto the narration's
+    tokens as [token, start seconds]. Returns None when the events are malformed or do not cover
+    the narration exactly.
+
+    After an inline <break>, the SDK can emit an extra event whose text is the current word plus
+    the rest of the sentence, followed by normal events for those words (Speech SDK issue #3068).
+    Such an event is reduced to the words not repeated by the events after it. Any other multi-word
+    event is split and its words are spread over its duration.
+    """
+    parsed = []
+    last_start, last_offset = 0.0, -1
+    for event in events:
+        if not isinstance(event, (list, tuple)) or not 2 <= len(event) <= 4 or not isinstance(event[0], str):
+            return None
+        start, span, offset = event[1], (event[2] if len(event) > 2 else 0.0), (event[3] if len(event) > 3 else -1)
+        if not all(_number(v) for v in (start, span, offset)) or start < 0 or span < 0 or offset < -1:
+            return None
+        if start + 0.001 < last_start:
+            return None
+        if offset >= 0:
+            if offset <= last_offset:
+                return None
+            last_offset = offset
+        last_start = start
+        words = tokens(html.unescape(event[0]))
+        if words:
+            parsed.append([words, start, span, offset])
+    chars, stamps = [], []
+    for k, (words, start, span, offset) in enumerate(parsed):
+        later = parsed[k + 1][0] if k + 1 < len(parsed) else []
+        if len(words) > 1 and offset < 0:
+            if chars and chars[-1] == words[0]:
+                words = words[1:]
+            if later and later[0] in words:
+                words = words[:words.index(later[0])]
+        if not words:
+            continue
+        if len(words) > 1 and span <= 0:
+            span = max((parsed[k + 1][1] if later else start) - start, 0.0)
+        total, seen = sum(len(w) for w in words), 0
+        for w in words:
+            stamps.extend([round(start + span * seen / total, 3)] * len(w))
+            chars.append(w)
+            seen += len(w)
+    if "".join(chars) != "".join(expected):
+        return None
+    out, pos = [], 0
+    for w in expected:
+        out.append([w, stamps[pos]])
+        pos += len(w)
     return out
 
 
@@ -380,13 +487,16 @@ class Narration:
         words = sum(len(p.split()) for p in parts if isinstance(p, str))
         return words / WORDS_PER_SECOND + sum(p for p in parts if isinstance(p, float)) + 0.4
 
-    def words(self, key: str) -> list[list]:
-        """[word, start seconds] for each spoken word: measured by Azure when available, else estimated."""
+    def timed_words(self, key: str) -> tuple[list[list], bool]:
+        """([token, start seconds] for each spoken token, measured). Timings are measured when the
+        cached clip has valid Azure word boundaries, otherwise estimated from word length and pauses."""
         if self.has_audio(key):
-            measured = self.metadata(key).get("words")
-            if measured:
-                return measured
-        return estimate_words(spoken_parts(self.segments[key], self.pauses), self.duration(key))
+            events = self.metadata(key).get("words")
+            if events:
+                aligned = align_words(events, spoken_tokens(self.segments[key], self.pauses))
+                if aligned is not None:
+                    return aligned, True
+        return estimate_words(spoken_parts(self.segments[key], self.pauses), self.duration(key)), False
 
     def generate(self, *, force: bool = False) -> None:
         if self.silent:
@@ -406,6 +516,10 @@ class Narration:
             words = None
             if self.auth_mode == "cli":
                 content, words = synthesize_cli(self.endpoint, body)
+                if words and align_words(words, spoken_tokens(self.segments[key], self.pauses)) is None:
+                    print(f"WARNING: Azure word timings for '{key}' are malformed; its cues will use estimates",
+                          flush=True)
+                    words = None
             else:
                 content = synthesize(api_key, region, body)
             clip = self.clip(key)

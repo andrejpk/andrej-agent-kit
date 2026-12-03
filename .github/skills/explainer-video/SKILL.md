@@ -178,8 +178,12 @@ Use `self.reveal(mob)` (a short fade-up) for callouts.
 
 Cue each visual to the words that introduce it instead of guessing waits.
 `self.at("the response")` blocks until 0.1 seconds before those words are
-spoken in the current clip. Phrases match a few consecutive spoken words,
-ignoring case and punctuation. Pick words that are distinctive within
+spoken in the current clip. Phrases match a few consecutive whole spoken
+words, ignoring case and punctuation: "login" does not match "log in".
+Hyphens and dashes separate words ("log-in" and "log in" are the same cue),
+while apostrophes and digit separators do not ("don't" matches "dont",
+"10,000" matches "10000"). An acronym also matches its letters spelled out,
+so "API" matches "A.P.I." and "A P I". Pick words that are distinctive within
 the clip, and call cues in narration order: each `at()` searches forward
 from the previous cue, so a phrase that was already passed, or that is not
 in the clip, raises an error naming the segment and word position.
@@ -188,9 +192,14 @@ longer than that. `until(frac)` (a fraction of the clip) still works for
 beats that are not tied to a word.
 
 Word timings come from Azure Speech word boundaries, stored with each
-cached clip in CLI mode. Silent previews and key mode estimate timings
-from word length and explicit pauses, so cues are approximate until a
-CLI-mode narrated build. Clips cached before word timings were added are
+cached clip in CLI mode. They are checked against the script when cached
+and when read: a boundary that covers several words is split across its
+duration, and a known SDK artifact after inline breaks (an extra event
+holding the rest of the sentence) is dropped. If the timings still do not
+cover the script exactly, generation prints a warning and that clip's cues
+use estimates. Silent previews and key mode estimate timings from word
+length and explicit pauses, so cues are approximate until a CLI-mode
+narrated build. Clips cached before word timings were added are
 regenerated once.
 
 For a sourced claim, cue the footnote where the claim starts:
@@ -220,6 +229,10 @@ them after the build. Respond to each one rather than ignoring it:
 - **Slide cleared before its narration ends**: call `done()` before
   `clear_all()`, or the next slide's visuals would play over this clip.
 - **Animation overruns narration**: cut animation or lengthen the narration.
+- **Narration has no valid word timings; cues use estimates**: a narrated
+  build fell back to estimated cue times for that clip. In key mode this is
+  expected for every clip. In CLI mode, rebuild with `--force` to regenerate
+  speech, and check the frames around that clip's cues if it persists.
 
 After a build, `<external-workspace>/out/build-<resolution>.json` lists every
 segment's start time (relative to its scene) and length. Review frames with
