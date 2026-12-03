@@ -248,8 +248,8 @@ others are relative to the scene or clip named below.
   "timings": {"S1UncertainOutcome": [{
     "key": "lost_response", "start": 15.4, "seconds": 16.0, "video_start": 15.4,
     "estimated": true, "words_estimated": true,
-    "cues": [{"phrase": "the response", "offset": 2.633, "fired": 18.467,
-              "lag": 0.433, "video_spoken": 18.033, "video_fired": 18.467}],
+    "cues": [{"phrase": "the response", "offset": 2.617, "fired": 18.467,
+              "lag": 0.45, "video_spoken": 18.017, "video_fired": 18.467}],
     "warnings": []
   }]}
 }
@@ -288,11 +288,14 @@ manifest = json.loads(Path(r"<external-workspace>\out\build-1080p60.json").read_
 narration = Narration(topic, silent=manifest["silent"])
 for scene in manifest["order"]:
     for event in manifest["timings"][scene]:
-        for word, seconds in narration.words(event["key"]):
-            print(f"{event['video_start'] + seconds:8.3f} {word}")
+        words, measured = narration.timed_words(event["key"])
+        for token, seconds in words:
+            print(f"{event['video_start'] + seconds:8.3f} {token}")
 ```
 
-For a narrated build, run this with the same `script.py`, `.env` settings,
+`timed_words` returns case-folded tokens (punctuation removed) in spoken
+order, so take display text from `script.py`. For a narrated build, run
+this with the same `script.py`, `.env` settings,
 and audio cache as that build; if the narration was regenerated or its
 settings changed since, rebuild first so the word offsets match the audio.
 

@@ -206,7 +206,6 @@ class Narrated(Scene):
         self._cursor = 0
         self._last_cue = self._t0
         self._spoken_on_slide = True
-        measured = self.narration.has_audio(key) and bool(self.narration.metadata(key).get("words"))
         event = {
             "key": key, "start": self._t0, "seconds": self._dur,
             "estimated": self.narration.silent, "words_estimated": not measured, "cues": [],
