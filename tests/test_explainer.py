@@ -784,6 +784,30 @@ class CliSpeechTests(NarrationFixture):
         self.assertNotIn("key and region configured", output.getvalue())
         synth.assert_not_called()
 
+    def test_style_lint_flags_contrast_framing_but_not_plain_negation(self):
+        flagged = {
+            "inline": "Retries aren't a bug, they're a feature.",
+            "pair": "The goal isn't speed. It's trust.",
+            "foil": "Speed matters, not ceremony.",
+            "just": "The cache doesn't just store data.",
+        }
+        plain = {
+            "timeout": "A timeout does not tell us whether the transfer failed.",
+            "retry": "The bank returns the saved result instead of moving the money again.",
+            "lock": "If the lock is not available, the worker waits. It tries again later.",
+        }
+        notes = video.lint_narration({**flagged, **plain})
+        self.assertEqual({note.split(":")[0] for note in notes}, set(flagged))
+        example = azure.Narration(SKILL / "examples" / "banking-transfer", silent=True)
+        self.assertEqual(video.lint_narration(example.segments), [])
+
+    def test_check_prints_style_notes(self):
+        self.write_script(segments={"intro": "It isn't a leap. It's a progression."})
+        output = io.StringIO()
+        with redirect_stdout(output):
+            video.check(self.project)
+        self.assertIn("STYLE: intro: ", output.getvalue())
+
 
 class CueSyncTests(NarrationFixture):
     def test_tokens_split_dashes_and_hyphens_but_join_apostrophes_and_numbers(self):

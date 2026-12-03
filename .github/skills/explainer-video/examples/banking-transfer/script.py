@@ -48,7 +48,8 @@ SEGMENTS = {
     ),
     "takeaway": (
         "The principle is simple: make the financial effect atomic, and make retries safe. "
-        "This example covers an internal transfer, not interbank clearing or settlement. "
+        "This example covers only an internal transfer. "
+        "Interbank clearing and settlement are separate steps. "
         "Real systems also need fraud controls, reconciliation, audit trails, and recovery procedures."
     ),
 }

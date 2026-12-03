@@ -114,6 +114,23 @@ such as "it isn't X, it's Y" contrast framing, rhetorical
 "Here's the thing" setups, and triplet lists added for rhythm. State the
 point directly.
 
+`video.py check` lists `STYLE:` notes for phrasing that tends to sound
+machine-written: contrast framing ("isn't X, it's Y", "not just X",
+"X, not Y", "instead of"), staged run-ups, dramatic fragments, inflated
+words, dashes, and sentences over 28 words. `build` prints the same notes.
+They are advisory: reword the sentence, or keep it when the contrast
+corrects a misconception the viewer is likely to hold.
+
+The check is a cheap first pass; it cannot judge forced triads, unsourced
+"research shows" claims, or rhetorical questions without false alarms.
+After drafting, also review the narration with the
+[Humanizer](https://github.com/blader/humanizer) skill (MIT license; it
+catalogs Wikipedia's "Signs of AI writing") if it is installed, for example
+"humanize the SEGMENTS text in `<topic>/script.py`". Ask it to keep every
+claim and segment key, and keep TTS spellings such as "A I". If it is not
+installed, ask the user before installing it, or do the same review by
+rereading each segment against that list.
+
 Use one idea per sentence and two to five sentences per segment. Aim for
 8-25 seconds per clip. Spell out words and numbers that TTS might mangle:
 "one hundred dollars", "A P I", "idempotency key". Use plain narration text,

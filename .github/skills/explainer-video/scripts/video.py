@@ -21,6 +21,7 @@ sys.dont_write_bytecode = True
 from azure_narration import (
     Narration, check_cli_dependencies, probe_seconds, speech_auth, speech_credentials, work_directory,
 )
+from narration_style import lint_narration
 
 QUALITIES = {"low": ("-ql", "480p15"), "medium": ("-qm", "720p30"), "high": ("-qh", "1080p60")}
 
@@ -79,6 +80,17 @@ def check(project: Path) -> int:
     except ValueError as exc:
         print(f"OPTIONAL for silent preview: {exc}")
     print("Optional: LaTeX for MathTex; Inter font for matching the default style.")
+    if (project / "script.py").is_file():
+        try:
+            notes = lint_narration(Narration(project, silent=True).segments)
+        except ValueError as exc:
+            print(f"MISSING: valid narration ({exc})")
+            missing.append("narration")
+        else:
+            for note in notes:
+                print(f"STYLE: {note}")
+            if not notes:
+                print("OK: narration style (no flagged phrasing)")
     if missing:
         print("See README setup instructions. No packages were installed.")
     return 1 if missing else 0
@@ -181,6 +193,9 @@ def build(project: Path, quality: str, silent: bool, force: bool, only: str | No
     order = scene_order(project)
     selected = parse_only(only, order) if only is not None else set(order)
     narration = Narration(project, silent=silent)
+    style = lint_narration(narration.segments)
+    if style:
+        print(f"{len(style)} narration style note(s):\n  " + "\n  ".join(style))
     flag, resolution = QUALITIES[quality]
     media = workspace / "media"
     records = media / "renders" / resolution
