@@ -17,7 +17,10 @@ Ask where video source scripts should live unless the user already specified
 it. Keeping source scripts in a repository is the user's choice; generated
 artifacts must stay outside repositories.
 Read the sources being explained. Separate measured facts from illustrative
-assumptions; never invent benchmarks, customer results, or regulatory claims.
+assumptions; never invent metrics, benchmarks, customer results, or regulatory
+claims. Every number shown on screen needs a source: show a short footnote
+with `cite()` where the claim is spoken, or label the value as illustrative
+or fictional. If no source supports a number, drop it or ask the user.
 Choose three to five mechanisms that can be drawn.
 
 For a banking demo, start with `examples/banking-transfer`. It explains a
@@ -116,6 +119,15 @@ Use one idea per sentence and two to five sentences per segment. Aim for
 "one hundred dollars", "A P I", "idempotency key". Use plain narration text,
 not SSML; the kit escapes it safely and constructs SSML.
 
+Add a pause with bracketed seconds, for example `"The app sees a timeout.
+[0.4] A timeout does not tell us..."` (up to 5 seconds). Neural voices
+barely pause at `;` and often run a question straight into its answer, so
+the kit reads `;` as a sentence end plus 0.35 seconds and adds 0.4 seconds
+after a `?` that is followed by more text, unless you write an explicit
+pause there. Tune or disable these with `PAUSES = {";": 0.35, "?": 0.4}`
+(0 to 2 seconds; 0 turns one off). Changing pauses regenerates the
+affected clips.
+
 The default voice is `en-US-Andrew:DragonHDLatestNeural` (Andrew HD). Prefer
 HD (`DragonHD`) voices for natural cadence; standard neural voices such as
 `en-US-JennyNeural` can sound robotic. Any HD or standard voice short name from
@@ -144,15 +156,15 @@ class S1Problem(Narrated):
         self.say("intro")
         title = self.heading("One transfer, one posting")
         self.play(self.type_in(title))
-        self.until(0.5)
+        self.at("can be lost")
         self.play(self.reveal(chip("Lost reply", C_BAD)))
         self.done()
         self.clear_all()
 ```
 
-`say` starts a clip, `until` waits to a fraction of its length, and `done`
-pads to its end. End one segment before starting the next. The kit warns
-when animation overruns narration. Use one scene per section; set `ORDER`
+`say` starts a clip, `at(phrase)` waits until the narrator starts saying
+that phrase, and `done` holds half a second past the clip's end. End one
+segment before starting the next. Use one scene per section; set `ORDER`
 to the exact rendering and joining order.
 
 `heading` returns a left-aligned title in the top-left corner. If the scene
@@ -162,13 +174,52 @@ slides in the tag and types the title with a block cursor; avoid
 `Write(title)`, which gives the stroke-drawing look of stock Manim videos.
 Use `self.reveal(mob)` (a short fade-up) for callouts.
 
-### Timing and pacing
+### Syncing visuals to narration
 
-Narration is plain text with no SSML, so create pauses with animation or
-`self.wait()` before calling `say()`. A short silent title or transition
-card before a section's first `say()` gives viewers time to switch context.
-Draw each visual before the narration refers to it; use `until(frac)` to
-bring in a callout just ahead of the words that mention it.
+Cue each visual to the words that introduce it instead of guessing waits.
+`self.at("the response")` blocks until 0.1 seconds before those words are
+spoken in the current clip. Phrases match a few consecutive spoken words,
+ignoring case and punctuation. Pick words that are distinctive within
+the clip, and call cues in narration order: each `at()` searches forward
+from the previous cue, so a phrase that was already passed, or that is not
+in the clip, raises an error naming the segment and word position.
+Avoid cueing a clip's first few words; the title animation usually takes
+longer than that. `until(frac)` (a fraction of the clip) still works for
+beats that are not tied to a word.
+
+Word timings come from Azure Speech word boundaries, stored with each
+cached clip in CLI mode. Silent previews and key mode estimate timings
+from word length and explicit pauses, so cues are approximate until a
+CLI-mode narrated build. Clips cached before word timings were added are
+regenerated once.
+
+For a sourced claim, cue the footnote where the claim starts:
+
+```python
+self.at("In one study")
+self.cite(T("Source: <publication>, <year>", 18, color=DIM).to_edge(DOWN))
+```
+
+Start speaking promptly on each slide; a short title typing beat is fine.
+Use `self.wait()` before `say()` only for a deliberate silent title or
+transition card.
+
+### Pacing warnings
+
+The kit records pacing warnings while rendering and `video.py build` prints
+them after the build. Respond to each one rather than ignoring it:
+
+- **Visual cued to a phrase is late**: earlier animations on the slide run
+  long. Shorten their `run_time`, cue them later, or move the cue to later
+  words.
+- **Source footnote appears long after the last cue**: call `at()` with the
+  phrase where the sourced claim starts, then `cite()`.
+- **Visuals before narration starts**: the slide sits silent for over two
+  seconds. Call `say()` earlier, or keep the silence only if it is a
+  deliberate transition.
+- **Slide cleared before its narration ends**: call `done()` before
+  `clear_all()`, or the next slide's visuals would play over this clip.
+- **Animation overruns narration**: cut animation or lengthen the narration.
 
 After a build, `<external-workspace>/out/build-<resolution>.json` lists every
 segment's start time (relative to its scene) and length. Review frames with
@@ -222,6 +273,14 @@ Read every `<external-workspace>/review/<Scene>.png`. Fix overlap, tiny labels, 
 unintended filled boxes, and objects left behind from earlier beats. Contact
 sheets are samples, not proof that every frame is correct. Extract additional
 frames around transitions when needed.
+
+For key or complex visuals (the core mechanism, dense diagrams, data
+slides), run a small judge panel: give two or three reviewer sub-agents the
+rendered stills plus the narration for that slide, each with a different
+focus (for example clarity for a newcomer, accuracy against the sources,
+and visual polish). Ask for concrete defects, not general praise, and fix
+issues that more than one reviewer raises or that affect accuracy. Reviewers
+see stills only; check motion and timing yourself.
 
 ## 6. Generate narration and render
 
