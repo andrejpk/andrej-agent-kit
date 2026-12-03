@@ -127,6 +127,7 @@ def build(project: Path, quality: str, silent: bool, force: bool) -> Path:
     clips = []
     timings = {}
     scene_starts = {}
+    stale_kit = set()
     elapsed = 0.0
     for scene in order:
         log = workspace / f"media-{scene}.log"
@@ -151,7 +152,12 @@ def build(project: Path, quality: str, silent: bool, force: bool) -> Path:
         scene_starts[scene] = round(elapsed, 3)
         for event in timings[scene]:
             event["video_start"] = round(elapsed + event["start"], 3)
-            for cue in event.get("cues", []):
+            if "cues" not in event:
+                # Written by an older copied explainer_kit.py; null means "not recorded", unlike [].
+                stale_kit.add(scene)
+                event["cues"] = None
+                event.setdefault("words_estimated", None)
+            for cue in event["cues"] or []:
                 cue["video_spoken"] = round(event["video_start"] + cue["offset"], 3)
                 cue["video_fired"] = round(elapsed + cue["fired"], 3)
         elapsed += probe_seconds(clip)
@@ -184,6 +190,12 @@ def build(project: Path, quality: str, silent: bool, force: bool) -> Path:
     flagged = [w for events in timings.values() for event in events for w in event.get("warnings", [])]
     if flagged:
         print(f"{len(flagged)} pacing warning(s):\n  " + "\n  ".join(flagged))
+    if stale_kit:
+        print(
+            f"WARNING: {', '.join(sorted(stale_kit))} used an older copied explainer_kit.py, so cue "
+            "timings were not recorded (cues: null). Copy scripts/explainer_kit.py and "
+            "scripts/azure_narration.py from the skill into the topic folder again."
+        )
     print(f"{output}\n{duration:.1f} seconds, {resolution}, {'silent preview' if silent else 'narrated'}")
     return output
 

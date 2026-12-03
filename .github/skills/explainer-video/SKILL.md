@@ -262,28 +262,54 @@ others are relative to the scene or clip named below.
   clip length is estimated (silent preview); `words_estimated` means its word
   and cue times are estimated (silent preview or key mode).
 - Each `cues` entry is one `at()` call: `offset` is when the narrator starts
-  the phrase, relative to the clip; `fired` is the scene time the cued
-  visual started; `video_spoken` and `video_fired` are the same two moments
+  the phrase, relative to the clip; `fired` is the scene time `at()`
+  returned, which is when the cued visual starts if its animation follows
+  immediately; `video_spoken` and `video_fired` are the same two moments
   in the joined video. `lag` is `fired` minus spoken time: about `-0.1` (the
-  default lead) when on time, positive when the visual trails the words.
+  default lead) when on time, positive when `at()` returned after the words
+  started.
+- `cues` is `null` (not recorded, unlike `[]` for none) when a topic uses
+  an older copied `explainer_kit.py`; the build prints a warning to copy
+  the current helpers again.
 - `warnings` (when present) lists that segment's pacing warnings.
 
 Per-word times are not copied into the manifest. For word-level work, such
-as captions, add `video_start` to each start time from
-`Narration.words(key)`, which returns `[word, clip seconds]` pairs.
+as captions, rebuild them from the same narration the build used and add
+each segment's `video_start`:
+
+```python
+import json, sys
+from pathlib import Path
+sys.path.insert(0, r"<skill-dir>\scripts")  # or the topic folder, if the helpers are copied there
+from azure_narration import Narration
+
+topic = Path(r"<topic>")
+manifest = json.loads(Path(r"<external-workspace>\out\build-1080p60.json").read_text(encoding="utf-8"))
+narration = Narration(topic, silent=manifest["silent"])
+for scene in manifest["order"]:
+    for event in manifest["timings"][scene]:
+        for word, seconds in narration.words(event["key"]):
+            print(f"{event['video_start'] + seconds:8.3f} {word}")
+```
+
+For a narrated build, run this with the same `script.py`, `.env` settings,
+and audio cache as that build; if the narration was regenerated or its
+settings changed since, rebuild first so the word offsets match the audio.
 
 Use the manifest in review: list every cue with its lag, jump the player
 to a `video_spoken` time to check a beat, and extract stills just after
 cues fire to give a judge panel the moment each visual lands:
 
 ```powershell
-$m = Get-Content "<external-workspace>\out\build-480p15.json" -Raw | ConvertFrom-Json
-$cues = foreach ($s in $m.order) { foreach ($e in $m.timings.$s) { $e.cues } }
+$ws = "<external-workspace>"
+$m = Get-Content "$ws\out\build-480p15.json" -Raw | ConvertFrom-Json
+$cues = foreach ($s in $m.order) { foreach ($e in $m.timings.$s) { foreach ($c in $e.cues) { $c } } }
 $cues | Format-Table video_spoken, lag, phrase
+New-Item -ItemType Directory -Force "$ws\review" | Out-Null
 $i = 0
 foreach ($c in $cues) {
   $i++
-  ffmpeg -y -loglevel error -ss ($c.video_fired + 1) -i "<external-workspace>\out\$($m.output)" -frames:v 1 ("cue{0:D2}.png" -f $i)
+  ffmpeg -y -loglevel error -ss ($c.video_fired + 1) -i "$ws\out\$($m.output)" -frames:v 1 ("$ws\review\cue{0:D2}.png" -f $i)
 }
 ```
 
