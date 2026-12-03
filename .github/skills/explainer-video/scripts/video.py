@@ -93,6 +93,24 @@ def has_audio(path: Path) -> bool:
     return "audio" in result.stdout.splitlines()
 
 
+def clip_format(path: Path) -> dict:
+    """Stream properties that must match across clips for the stream-copy join."""
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries",
+         "stream=codec_type,codec_name,width,height,r_frame_rate,sample_rate,channels", "-of", "json", str(path)],
+        capture_output=True, text=True, check=True,
+    )
+    streams = json.loads(result.stdout).get("streams", [])
+    video = next((s for s in streams if s.get("codec_type") == "video"), None)
+    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    if video is None:
+        raise RuntimeError(f"{path.name} has no video stream")
+    return {
+        "video": f"{video.get('codec_name')} {video.get('width')}x{video.get('height')} @ {video.get('r_frame_rate')} fps",
+        "audio": audio and f"{audio.get('codec_name')} {audio.get('sample_rate')} Hz x{audio.get('channels')}",
+    }
+
+
 def require_media_tools() -> None:
     for name in ("ffmpeg", "ffprobe"):
         if shutil.which(name) is None:
@@ -118,24 +136,32 @@ def file_sha256(path: Path) -> str:
 
 
 def segment_fingerprint(narration: Narration, key: str) -> str | None:
-    """Identifies the narration a scene was timed against: estimate inputs when silent, else the exact audio."""
-    if key not in narration.segments:
+    """Identifies what a scene was timed against: the exact audio (if narrated) plus the duration and
+    word timings its cues used, so new word events or a changed aligner also invalidate reuse."""
+    if key not in narration.segments or not (narration.silent or narration.has_audio(key)):
         return None
-    if narration.silent:
-        return narration.digest(key)
-    return narration.metadata(key)["audio_sha256"] if narration.has_audio(key) else None
+    words, measured = narration.timed_words(key)
+    payload = {
+        "audio": None if narration.silent else narration.metadata(key)["audio_sha256"],
+        "seconds": narration.duration(key), "words": words, "measured": measured,
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
 
-def reusable_render(record_path: Path, clip: Path, narration: Narration) -> list:
+def reusable_render(scene: str, record_path: Path, clip: Path, narration: Narration) -> list:
     """Timings of a previous render that still matches this build's mode and narration, else ValueError."""
     if not record_path.is_file() or not clip.is_file():
         raise ValueError("no previous render at this quality")
     try:
         record = json.loads(record_path.read_text(encoding="utf-8"))
-        silent, clip_sha256, fingerprints, timings = (
-            record["silent"], record["clip_sha256"], dict(record["narration"]), list(record["timings"]))
+        recorded_scene, silent, clip_sha256, fingerprints, timings = (
+            record["scene"], record["silent"], record["clip_sha256"],
+            dict(record["narration"]), list(record["timings"]))
     except (ValueError, KeyError, TypeError):
         raise ValueError("its render record is unreadable") from None
+    # Case-insensitive file systems would otherwise match a scene renamed only by case.
+    if recorded_scene != scene:
+        raise ValueError(f"its render was recorded as {recorded_scene}")
     if silent != narration.silent:
         raise ValueError(f"its last render at this quality was {'silent' if silent else 'narrated'}")
     if clip_sha256 != file_sha256(clip):
@@ -163,7 +189,8 @@ def build(project: Path, quality: str, silent: bool, force: bool, only: str | No
     for scene in order:
         if scene not in selected:
             try:
-                reused[scene] = reusable_render(records / f"{scene}.json", clip_dir / f"{scene}.mp4", narration)
+                reused[scene] = reusable_render(
+                    scene, records / f"{scene}.json", clip_dir / f"{scene}.mp4", narration)
             except ValueError as reason:
                 raise ValueError(
                     f"Cannot reuse {scene}: {reason}. Add it to --only, or run a full build "
@@ -201,8 +228,9 @@ def build(project: Path, quality: str, silent: bool, force: bool, only: str | No
         log = workspace / f"media-{scene}.log"
         timing_path = media / "narration" / f"{scene}.json"
         record_path = records / f"{scene}.json"
-        timing_path.unlink(missing_ok=True)
-        record_path.unlink(missing_ok=True)
+        # A failed render must not leave the previous clip to be paired with new timings.
+        for stale in (record_path, timing_path, clip):
+            stale.unlink(missing_ok=True)
         print(f"Rendering {scene} ({resolution})", flush=True)
         with log.open("w", encoding="utf-8") as stream:
             result = subprocess.run(
@@ -219,9 +247,20 @@ def build(project: Path, quality: str, silent: bool, force: bool, only: str | No
         timings[scene] = json.loads(timing_path.read_text(encoding="utf-8"))
         # Lets a later --only build reuse this exact render at this quality.
         record_path.write_text(json.dumps({
-            "silent": silent, "clip_sha256": file_sha256(clip), "timings": timings[scene],
+            "scene": scene, "silent": silent, "clip_sha256": file_sha256(clip), "timings": timings[scene],
             "narration": {e["key"]: segment_fingerprint(narration, e["key"]) for e in timings[scene]},
         }, indent=2), encoding="utf-8")
+    if reused:
+        # Reused clips may come from an older Manim or config; stream copy needs identical formats.
+        formats = {scene: clip_format(clip) for scene, clip in zip(order, clips)}
+        expected = next(formats[s] for s in order if s not in reused)
+        describe = lambda f: f"{f['video']}, audio {f['audio'] or 'none'}"
+        for scene, found in formats.items():
+            if found != expected:
+                raise RuntimeError(
+                    f"{scene} clip is {describe(found)} but this build is {describe(expected)}; "
+                    "add it to --only or run a full build"
+                )
     for scene, clip in zip(order, clips):
         # Scene-relative times become final-video times by adding the scene's start in the joined video.
         scene_starts[scene] = round(elapsed, 3)
