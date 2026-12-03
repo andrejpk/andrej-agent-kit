@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -18,6 +19,7 @@ from unittest.mock import MagicMock, patch
 from xml.etree import ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
+ORIGINAL_ENV = dict(os.environ)
 SKILL = ROOT / ".github" / "skills" / "explainer-video"
 sys.path.insert(0, str(SKILL / "scripts"))
 
@@ -466,19 +468,28 @@ class CliSpeechTests(NarrationFixture):
     def test_cli_generates_caches_without_key_and_never_calls_key_transport(self):
         narration = azure.Narration(self.project)
         with patch.object(azure, "check_cli_dependencies"), patch.object(
-            azure, "synthesize_cli", return_value=b"fake-mp3",
+            azure, "synthesize_cli", side_effect=[
+                (b"fake-mp3", [["A", 0.1, 0.1, 0], ["transfer", 0.3, 0.4, 2], ["can", 0.8, 0.2, 11],
+                               ["be", 1.0, 0.1, 15], ["retried", 1.2, 0.5, 18]]),
+                (b"fake-mp3", [["Unrelated", 0.1, 0.4, 0]]),
+            ],
         ) as synth, patch.object(azure, "synthesize") as key_synth, patch.object(
             azure, "speech_credentials",
         ) as keys, patch.object(azure, "probe_seconds", return_value=2):
-            narration.generate()
+            with redirect_stdout(io.StringIO()) as output:
+                narration.generate()
             self.assertEqual(synth.call_count, 2)
             self.assertEqual(synth.call_args.args[0], self.endpoint)
+            self.assertIn("WARNING: Azure word timings for 'retry' are malformed", output.getvalue())
             narration.generate()
             self.assertEqual(synth.call_count, 2)
             key_synth.assert_not_called()
             keys.assert_not_called()
         meta = json.loads(narration.clip("intro").with_suffix(".json").read_text(encoding="utf-8"))
-        self.assertEqual(set(meta), {"digest", "seconds", "audio_sha256"})
+        self.assertEqual(set(meta), {"digest", "seconds", "audio_sha256", "words"})
+        self.assertEqual(narration.timed_words("intro")[0][1], ["transfer", 0.3])
+        self.assertTrue(narration.timed_words("intro")[1])
+        self.assertFalse(narration.timed_words("retry")[1])
 
     def test_cli_failure_never_falls_back_or_changes_cache(self):
         narration = azure.Narration(self.project)
@@ -495,7 +506,10 @@ class CliSpeechTests(NarrationFixture):
         modules, sdk, identity, credential, result, _ = self.fake_sdk()
         body = azure.ssml("A & B", "en-US-JennyNeural", "en-US", "0%")
         with modules:
-            self.assertEqual(azure.synthesize_cli(self.endpoint, body), b"fake-mp3")
+            self.assertEqual(azure.synthesize_cli(self.endpoint, body), (b"fake-mp3", []))
+        sdk.SpeechConfig.return_value.set_property.assert_called_once_with(
+            sdk.PropertyId.SpeechServiceResponse_RequestWordBoundary, "true",
+        )
         identity.AzureCliCredential.assert_called_once_with(process_timeout=30)
         credential.get_token.assert_called_once_with(azure.TOKEN_SCOPE)
         sdk.SpeechConfig.assert_called_once_with(endpoint=self.endpoint, token_credential=credential)
@@ -562,6 +576,121 @@ class CliSpeechTests(NarrationFixture):
         self.assertIn("have NOT been tested", output.getvalue())
         self.assertNotIn("key and region configured", output.getvalue())
         synth.assert_not_called()
+
+
+class CueSyncTests(NarrationFixture):
+    def test_tokens_split_dashes_and_hyphens_but_join_apostrophes_and_numbers(self):
+        self.assertEqual(
+            azure.tokens("Wait\u2014continue. Don\u2019t log-in; 10,000 or 2.5 A.P.I. calls\u2013\u00c9t\u00e9"),
+            ["wait", "continue", "dont", "log", "in", "10000", "or", "25", "a", "p", "i", "calls", "\u00e9t\u00e9"],
+        )
+
+    def test_cue_matches_whole_words_in_order(self):
+        spoken = azure.tokens("First log in, then the login screen, then log in again.")
+        self.assertEqual(azure.find_phrase(spoken, 0, "login"), (5, 6))
+        self.assertEqual(azure.find_phrase(spoken, 0, "Log-in"), (1, 3))
+        self.assertEqual(azure.find_phrase(spoken, 3, "log in"), (8, 10))
+        self.assertIsNone(azure.find_phrase(spoken, 6, "login"))
+        self.assertIsNone(azure.find_phrase(spoken, 0, "first log in then the log"))
+        with self.assertRaisesRegex(ValueError, "letters or digits"):
+            azure.find_phrase(spoken, 0, "--")
+
+    def test_acronyms_match_spelled_letters_but_not_arbitrary_words(self):
+        self.assertEqual(azure.find_phrase(azure.tokens("Call the A P I now"), 0, "the API"), (1, 5))
+        self.assertEqual(azure.find_phrase(azure.tokens("Call the API now"), 0, "A.P.I. now"), (2, 4))
+        self.assertIsNone(azure.find_phrase(azure.tokens("a pin"), 0, "apin"))
+        self.assertIsNone(azure.find_phrase(azure.tokens("in to"), 0, "into"))
+
+    def test_silent_estimates_use_the_same_tokens(self):
+        self.write_script(segments={"intro": "Wait\u2014continue; the A.P.I. [0.5] works?"})
+        narration = azure.Narration(self.project, silent=True)
+        words, measured = narration.timed_words("intro")
+        self.assertFalse(measured)
+        spoken = [w for w, _ in words]
+        self.assertEqual(spoken, ["wait", "continue", "the", "a", "p", "i", "works"])
+        self.assertIsNotNone(azure.find_phrase(spoken, 0, "continue"))
+        self.assertIsNotNone(azure.find_phrase(spoken, 0, "API works"))
+        starts = [t for _, t in words]
+        self.assertEqual(starts, sorted(starts))
+        self.assertGreater(starts[2] - starts[1], 0.35)
+        self.assertGreater(starts[6] - starts[5], 0.5)
+
+    def test_align_splits_multi_word_events_and_drops_break_artifacts(self):
+        expected = azure.tokens("Log-in, then wait. Dia tidak memberi.")
+        events = [
+            ["log-in", 0.0, 0.5, 0], ["then", 0.6, 0.2, 8], ["wait", 0.9, 0.3, 13],
+            ["dia tidak memberi", 1.8, 1.5, -1], ["tidak", 2.1, 0.2, 23], ["memberi", 2.4, 0.4, 29],
+        ]
+        self.assertEqual(azure.align_words(events, expected), [
+            ["log", 0.0], ["in", 0.3], ["then", 0.6], ["wait", 0.9],
+            ["dia", 1.8], ["tidak", 2.1], ["memberi", 2.4],
+        ])
+        duplicate = events[:3] + [["dia", 1.8, 0.2, 19], ["dia tidak memberi", 1.8, 1.5, -1]] + events[4:]
+        self.assertEqual(azure.align_words(duplicate, expected)[4:], [["dia", 1.8], ["tidak", 2.1], ["memberi", 2.4]])
+        legacy = [["Log", 0.0], ["in", 0.3], ["then", 0.6], ["wait", 0.9], ["Dia", 1.8], ["tidak", 2.1], ["memberi", 2.4]]
+        self.assertEqual(azure.align_words(legacy, expected)[1], ["in", 0.3])
+
+    def test_align_rejects_malformed_or_incomplete_events(self):
+        expected = ["one", "two"]
+        good = [["one", 0.0, 0.2, 0], ["two", 0.4, 0.2, 4]]
+        self.assertIsNotNone(azure.align_words(good, expected))
+        for events in (
+            [["one", 0.0, 0.2, 0]],
+            [["one", 0.0, 0.2, 4], ["two", 0.4, 0.2, 0]],
+            [["one", 0.5, 0.2, 0], ["two", 0.1, 0.2, 4]],
+            [["one", float("nan"), 0.2, 0], ["two", 0.4, 0.2, 4]],
+            [["one", -1.0, 0.2, 0], ["two", 0.4, 0.2, 4]],
+            [["one", 0.0, 0.2, 0], ["three", 0.4, 0.2, 4]],
+            [["one", 0.0, 0.2, 0], "two"],
+        ):
+            self.assertIsNone(azure.align_words(events, expected), events)
+
+    def test_cached_clip_with_bad_timings_falls_back_to_estimates(self):
+        narration = azure.Narration(self.project)
+        self.seed(narration)
+        self.assertFalse(narration.timed_words("intro")[1])
+        meta_path = narration.clip("intro").with_suffix(".json")
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["words"] = [["A", 0.1, 0.1, 0], ["transfer", 0.3, 0.4, 2]]
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        words, measured = narration.timed_words("intro")
+        self.assertFalse(measured)
+        self.assertEqual([w for w, _ in words], ["a", "transfer", "can", "be", "retried"])
+
+    @unittest.skipUnless(importlib.util.find_spec("manim"), "Manim is not installed")
+    def test_narrated_build_warns_when_cues_use_estimates(self):
+        import warnings
+        with patch.dict(os.environ, ORIGINAL_ENV):
+            import explainer_kit
+
+        class Probe(explainer_kit.Narrated):
+            now = 0.0
+
+            def add_sound(self, *args, **kwargs):
+                pass
+
+        self.write_script(segments={"intro": "Wait\u2014continue to the login screen."})
+        narration = azure.Narration(self.project)
+        self.seed(narration)
+        for silent, expected in ((False, 1), (True, 0)):
+            narration.silent = silent
+            scene = object.__new__(Probe)
+            scene.narration = narration
+            scene._events, scene._pending_warnings, scene._cursor = [], [], 0
+            scene._t0 = scene._dur = scene._slide_start = 0.0
+            scene._spoken_on_slide = False
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                scene.say("intro")
+            notes = [str(w.message) for w in caught if "estimates" in str(w.message)]
+            self.assertEqual(len(notes), expected)
+            self.assertEqual(scene._events[0].get("warnings", []), notes)
+            if notes:
+                self.assertIn("narration 'intro'", notes[0])
+            self.assertEqual(scene.cue("continue"), scene._starts[1])
+            self.assertEqual(scene.cue("login"), scene._starts[4])
+            with self.assertRaisesRegex(ValueError, "narration order"):
+                scene.cue("wait")
 
 
 class WorkspaceTests(unittest.TestCase):

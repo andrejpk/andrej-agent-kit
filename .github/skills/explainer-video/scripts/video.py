@@ -171,6 +171,9 @@ def build(project: Path, quality: str, silent: bool, force: bool) -> Path:
         "duration": duration, "order": order, "timings": timings,
     }
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    flagged = [w for events in timings.values() for event in events for w in event.get("warnings", [])]
+    if flagged:
+        print(f"{len(flagged)} pacing warning(s):\n  " + "\n  ".join(flagged))
     print(f"{output}\n{duration:.1f} seconds, {resolution}, {'silent preview' if silent else 'narrated'}")
     return output
 

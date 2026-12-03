@@ -1,4 +1,8 @@
-"""Fictional same-bank transfer: safe retries, not a production banking design."""
+"""Fictional same-bank transfer: safe retries, not a production banking design.
+
+Pacing markup: "[0.4]" inserts a pause of that many seconds. A ";" is read as a period plus a
+short pause, and a "?" followed by more text gets a short pause (tune both with PAUSES).
+"""
 
 VOICE_NAME = "en-US-Andrew:DragonHDLatestNeural"
 LANGUAGE = "en-US"
@@ -7,12 +11,12 @@ SPEECH_RATE = "0%"
 SEGMENTS = {
     "intro": (
         "Imagine a customer moving one hundred dollars between two accounts at the same bank. "
-        "These accounts and amounts are fictional. We are explaining one idea: "
+        "These accounts and amounts are fictional. We are explaining one idea: [0.3] "
         "a repeated request must not move the money twice."
     ),
     "lost_response": (
         "The bank commits the transfer, but the response is lost on the way back. "
-        "The app sees a timeout. A timeout does not tell us whether the transfer failed, "
+        "The app sees a timeout. [0.4] A timeout does not tell us whether the transfer failed, "
         "or whether it succeeded and only the reply disappeared."
     ),
     "same_key": (
