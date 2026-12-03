@@ -9,7 +9,12 @@ from pathlib import Path
 
 from manim import *  # noqa: F403
 
-from azure_narration import Narration
+from azure_narration import Narration, norm
+
+# Longest a new slide should hold before narration starts (title typing plus a beat).
+PRE_ROLL = 2.0
+# A source footnote should appear within this many seconds of the cue where its claim starts.
+CITE_LAG = 2.5
 
 BG = "#0e1116"
 FG = "#e8e6e3"
@@ -164,22 +169,84 @@ class Narrated(Scene):
         self._t0 = 0.0
         self._dur = 0.0
         self._events = []
+        self._pending_warnings: list[str] = []
+        self._words: list[tuple[str, float]] = []
+        self._cursor = 0
+        self._last_cue = 0.0
+        self._slide_start = 0.0
+        self._spoken_on_slide = False
 
     @property
     def now(self) -> float:
         return self.renderer.time
 
+    @property
+    def speaking(self) -> bool:
+        return bool(self._events) and self.now < self._t0 + self._dur - 0.15
+
+    def _warn(self, message: str) -> None:
+        """Pacing warning, shown now and collected by video.py at the end of the build."""
+        text = f"{type(self).__name__} @{self.now:.1f}s: {message}"
+        warnings.warn(text, stacklevel=3)
+        if self._events:
+            self._events[-1].setdefault("warnings", []).append(text)
+        else:
+            self._pending_warnings.append(text)
+
     def say(self, key: str) -> None:
         if self._events and self.now + 1 / config.frame_rate < self._t0 + self._dur:
             raise ValueError("Narration clips overlap; call done() before starting the next clip")
+        pre_roll = 0.0 if self._spoken_on_slide else self.now - self._slide_start
         self._t0 = self.now
         self._dur = self.narration.duration(key)
-        self._events.append({
+        self._words = [(norm(w), float(t)) for w, t in self.narration.words(key)]
+        self._cursor = 0
+        self._last_cue = self._t0
+        self._spoken_on_slide = True
+        event = {
             "key": key, "start": self._t0, "seconds": self._dur,
             "estimated": self.narration.silent,
-        })
+        }
+        if self._pending_warnings:
+            event["warnings"] = self._pending_warnings
+            self._pending_warnings = []
+        self._events.append(event)
+        if pre_roll > PRE_ROLL:
+            self._warn(f"{pre_roll:.1f}s of visuals before '{key}' starts speaking")
         if self.narration.has_audio(key):
             self.add_sound(str(self.narration.clip(key)))
+
+    def cue(self, phrase: str) -> float:
+        """Clip-relative start of the next occurrence of phrase after the previous cue; advances past it."""
+        target = norm(phrase.replace(" ", ""))
+        if not target:
+            raise ValueError("Cue phrase must contain letters or digits")
+        for i in range(self._cursor, len(self._words)):
+            joined = ""
+            for j in range(i, len(self._words)):
+                joined += self._words[j][0]
+                if joined == target:
+                    self._cursor = j + 1
+                    return self._words[i][1]
+                if not target.startswith(joined):
+                    break
+        key = self._events[-1]["key"] if self._events else None
+        if key is None:
+            raise ValueError(f"Cue {phrase!r} has no narration; call say() first")
+        raise ValueError(
+            f"Cue {phrase!r} not found after word {self._cursor} of narration '{key}'. "
+            "Use the exact spoken words, and call cues in narration order."
+        )
+
+    def at(self, phrase: str, lead: float = 0.1) -> None:
+        """Wait until the narrator starts saying phrase (a few consecutive words of the current clip)."""
+        start = self.cue(phrase)
+        rest = self._t0 + start - lead - self.now
+        if rest < -0.6:
+            self._warn(f"visual cued to {phrase!r} is {-rest:.1f}s late; earlier animations run long")
+        self._last_cue = self._t0 + start
+        if rest > 1 / config.frame_rate:
+            self.wait(rest)
 
     def until(self, frac: float) -> None:
         if not 0 <= frac <= 1:
@@ -188,16 +255,26 @@ class Narrated(Scene):
         if rest > 1 / config.frame_rate:
             self.wait(rest)
 
-    def done(self, pad: float = 0.35) -> None:
+    def cite(self, *mobs: Mobject, run_time: float = 0.4) -> None:
+        """Fade in a source footnote; call it right after at(<phrase where the sourced claim starts>)."""
+        if self._events and self.now > self._last_cue + CITE_LAG:
+            self._warn(f"source footnote appears >{CITE_LAG}s after the last cue; cue it where the claim starts")
+        self.play(*(FadeIn(m) for m in mobs), run_time=run_time)
+
+    def done(self, pad: float = 0.5) -> None:
         if self.now > self._t0 + self._dur + 2.5:
-            warnings.warn("Animation overruns narration by more than 2.5 seconds", stacklevel=2)
+            self._warn("animation overruns narration by more than 2.5 seconds")
         rest = self._t0 + self._dur + pad - self.now
         if rest > 1 / config.frame_rate:
             self.wait(rest)
 
     def clear_all(self, run_time: float = 0.6) -> None:
+        if self.speaking:
+            self._warn(f"slide cleared {self._t0 + self._dur - self.now:.1f}s before its narration ends")
         if self.mobjects:
             self.play(FadeOut(Group(*self.mobjects)), run_time=run_time)
+        self._slide_start = self.now
+        self._spoken_on_slide = False
 
     chapter: str | None = None
 

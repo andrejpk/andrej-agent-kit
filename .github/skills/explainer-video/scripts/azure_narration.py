@@ -133,7 +133,7 @@ def check_cli_dependencies() -> None:
             raise ValueError(f"{package} requires >={minimum[0]}.{minimum[1]},<2; run uv sync")
 
 
-def synthesize_cli(endpoint: str, body: bytes) -> bytes:
+def synthesize_cli(endpoint: str, body: bytes) -> tuple[bytes, list[list]]:
     """Use only the CLI credential, never a fallback credential chain or a key."""
     from azure.core.exceptions import ClientAuthenticationError
     from azure.identity import AzureCliCredential, CredentialUnavailableError
@@ -154,7 +154,15 @@ def synthesize_cli(endpoint: str, body: bytes) -> bytes:
             config.set_speech_synthesis_output_format(
                 speechsdk.SpeechSynthesisOutputFormat.Audio24Khz96KBitRateMonoMp3,
             )
+            config.set_property(speechsdk.PropertyId.SpeechServiceResponse_RequestWordBoundary, "true")
             synthesizer = speechsdk.SpeechSynthesizer(speech_config=config, audio_config=None)
+            words: list[list] = []
+
+            def on_word(event):
+                if event.boundary_type == speechsdk.SpeechSynthesisBoundaryType.Word:
+                    words.append([event.text, round(event.audio_offset / 1e7, 3)])
+
+            synthesizer.synthesis_word_boundary.connect(on_word)
             result = synthesizer.speak_ssml_async(body.decode("utf-8")).get()
         except RuntimeError:
             raise RuntimeError(
@@ -173,14 +181,68 @@ def synthesize_cli(endpoint: str, body: bytes) -> bytes:
         audio = bytes(result.audio_data)
         if not audio:
             raise RuntimeError("Azure Speech returned empty audio")
-        return audio
+        return audio, words
 
 
-def ssml(text: str, voice: str, language: str, rate: str) -> bytes:
+PAUSE_TOKEN = re.compile(r"\[(\d+(?:\.\d+)?)\]")
+# Neural voices barely pause at ";" and often run a question straight into its answer.
+DEFAULT_PAUSES = {";": 0.35, "?": 0.4}
+
+
+def spoken_parts(text: str, pauses: dict[str, float]) -> list[str | float]:
+    """Split narration into text and pause seconds. "[0.5]" is an explicit pause; a ";" is spoken
+    as a period plus a pause, and a mid-text "?" gets a pause unless one is written after it."""
+    if pauses.get(";"):
+        text = re.sub(r";(?!\s*\[)\s*", f". [{pauses[';']}] ", text)
+    if pauses.get("?"):
+        text = re.sub(r"\?\s+(?=[^\s\[])", f"? [{pauses['?']}] ", text)
+    parts: list[str | float] = []
+    for k, piece in enumerate(PAUSE_TOKEN.split(text)):
+        if k % 2:
+            seconds = float(piece)
+            if not 0 < seconds <= 5:
+                raise ValueError("Narration pauses must be between 0 and 5 seconds")
+            parts.append(seconds)
+        elif piece.strip():
+            parts.append(re.sub(r"\s+", " ", piece).strip())
+    return parts
+
+
+def norm(word: str) -> str:
+    """Lowercase letters and digits only, for matching cue phrases to spoken words."""
+    return re.sub(r"[^a-z0-9]", "", word.lower())
+
+
+def ssml(text: str, voice: str, language: str, rate: str, pauses: dict[str, float] | None = None) -> bytes:
     root = ET.Element("speak", {"xmlns": SSML_NS, "version": "1.0", XML_LANG: language})
     node = ET.SubElement(root, "voice", {"name": voice})
-    ET.SubElement(node, "prosody", {"rate": rate}).text = text
+    prosody = ET.SubElement(node, "prosody", {"rate": rate})
+    last = None
+    for part in spoken_parts(text, DEFAULT_PAUSES if pauses is None else pauses):
+        if isinstance(part, float):
+            last = ET.SubElement(prosody, "break", {"time": f"{round(part * 1000)}ms"})
+        elif last is None:
+            prosody.text = (prosody.text or "") + part + " "
+        else:
+            last.tail = " " + part + " "
     return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+
+def estimate_words(parts: list[str | float], seconds: float) -> list[list]:
+    """Spread words over a clip by character weight, keeping explicit pauses; used without word timings."""
+    pause_total = sum(p for p in parts if isinstance(p, float))
+    words = [w for p in parts if isinstance(p, str) for w in p.split()]
+    weight = sum(len(w) + 1 for w in words) or 1
+    speech = max(seconds - pause_total - 0.2, 0.1)
+    out, t = [], 0.05
+    for part in parts:
+        if isinstance(part, float):
+            t += part
+            continue
+        for w in part.split():
+            out.append([w, round(t, 3)])
+            t += speech * (len(w) + 1) / weight
+    return out
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -257,6 +319,12 @@ class Narration:
             raise ValueError("SPEECH_RATE must be a percentage string")
         if not -50 <= int(self.rate[:-1]) <= 100:
             raise ValueError("SPEECH_RATE must be between -50% and 100%")
+        self.pauses = {**DEFAULT_PAUSES, **script.get("PAUSES", {})}
+        if any(k not in DEFAULT_PAUSES or not isinstance(v, (int, float)) or not 0 <= v <= 2
+               for k, v in self.pauses.items()):
+            raise ValueError("PAUSES maps ';' or '?' to seconds between 0 and 2")
+        for text in self.segments.values():
+            spoken_parts(text, self.pauses)
         self.auth_mode, self.endpoint = ("key", "") if self.silent else speech_auth(self.project)
         self.region = "" if self.silent or self.auth_mode == "cli" else speech_region(self.project)
 
@@ -273,10 +341,10 @@ class Narration:
         payload = {
             "provider": "azure-speech-rest-v1", "text": self.segments[key],
             "voice": self.voice, "language": self.language, "rate": self.rate,
-            "region": self.region, "format": OUTPUT_FORMAT,
+            "region": self.region, "format": OUTPUT_FORMAT, "pauses": self.pauses,
         }
         if self.auth_mode == "cli":
-            payload.update(provider="azure-speech-sdk-cli-v1", endpoint=self.endpoint)
+            payload.update(provider="azure-speech-sdk-cli-v2", endpoint=self.endpoint)
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
     def metadata(self, key: str) -> dict | None:
@@ -308,7 +376,17 @@ class Narration:
             return self.metadata(key)["seconds"]
         if not self.silent:
             raise ValueError(f"Missing or stale narration for {key}; generate audio or use --silent")
-        return len(self.segments[key].split()) / WORDS_PER_SECOND + 0.4
+        parts = spoken_parts(self.segments[key], self.pauses)
+        words = sum(len(p.split()) for p in parts if isinstance(p, str))
+        return words / WORDS_PER_SECOND + sum(p for p in parts if isinstance(p, float)) + 0.4
+
+    def words(self, key: str) -> list[list]:
+        """[word, start seconds] for each spoken word: measured by Azure when available, else estimated."""
+        if self.has_audio(key):
+            measured = self.metadata(key).get("words")
+            if measured:
+                return measured
+        return estimate_words(spoken_parts(self.segments[key], self.pauses), self.duration(key))
 
     def generate(self, *, force: bool = False) -> None:
         if self.silent:
@@ -324,9 +402,10 @@ class Narration:
         self.audio.mkdir(parents=True, exist_ok=True)
         for key in missing:
             print(f"Synthesizing {key}", flush=True)
-            body = ssml(self.segments[key], self.voice, self.language, self.rate)
+            body = ssml(self.segments[key], self.voice, self.language, self.rate, self.pauses)
+            words = None
             if self.auth_mode == "cli":
-                content = synthesize_cli(self.endpoint, body)
+                content, words = synthesize_cli(self.endpoint, body)
             else:
                 content = synthesize(api_key, region, body)
             clip = self.clip(key)
@@ -338,6 +417,7 @@ class Narration:
                 temp_meta.write_text(json.dumps({
                     "digest": self.digest(key), "seconds": seconds,
                     "audio_sha256": hashlib.sha256(content).hexdigest(),
+                    "words": words or None,
                 }), encoding="utf-8")
                 temp_audio.replace(clip)
                 temp_meta.replace(clip.with_suffix(".json"))
