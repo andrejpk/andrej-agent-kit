@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import importlib.util
 import json
 import math
@@ -98,26 +99,87 @@ def require_media_tools() -> None:
             raise ValueError(f"{name} is required on PATH; see README setup instructions")
 
 
-def build(project: Path, quality: str, silent: bool, force: bool) -> Path:
+def parse_only(value: str, order: list[str]) -> set[str]:
+    scenes = {name.strip() for name in value.split(",") if name.strip()}
+    if not scenes:
+        raise ValueError("--only needs at least one scene name")
+    unknown = sorted(scenes - set(order))
+    if unknown:
+        raise ValueError(f"--only scenes not in ORDER: {', '.join(unknown)}; choose from {', '.join(order)}")
+    return scenes
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def segment_fingerprint(narration: Narration, key: str) -> str | None:
+    """Identifies the narration a scene was timed against: estimate inputs when silent, else the exact audio."""
+    if key not in narration.segments:
+        return None
+    if narration.silent:
+        return narration.digest(key)
+    return narration.metadata(key)["audio_sha256"] if narration.has_audio(key) else None
+
+
+def reusable_render(record_path: Path, clip: Path, narration: Narration) -> list:
+    """Timings of a previous render that still matches this build's mode and narration, else ValueError."""
+    if not record_path.is_file() or not clip.is_file():
+        raise ValueError("no previous render at this quality")
+    try:
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        silent, clip_sha256, fingerprints, timings = (
+            record["silent"], record["clip_sha256"], dict(record["narration"]), list(record["timings"]))
+    except (ValueError, KeyError, TypeError):
+        raise ValueError("its render record is unreadable") from None
+    if silent != narration.silent:
+        raise ValueError(f"its last render at this quality was {'silent' if silent else 'narrated'}")
+    if clip_sha256 != file_sha256(clip):
+        raise ValueError("its video was replaced after it was recorded")
+    for key, fingerprint in fingerprints.items():
+        if segment_fingerprint(narration, key) != fingerprint:
+            raise ValueError(f"narration '{key}' changed since it was rendered")
+    return timings
+
+
+def build(project: Path, quality: str, silent: bool, force: bool, only: str | None = None) -> Path:
     project = project.resolve()
     workspace = work_directory(project)
     require_media_tools()
     if importlib.util.find_spec("manim") is None:
         raise ValueError("Manim is missing; run uv sync first")
     order = scene_order(project)
+    selected = parse_only(only, order) if only is not None else set(order)
     narration = Narration(project, silent=silent)
+    flag, resolution = QUALITIES[quality]
+    media = workspace / "media"
+    records = media / "renders" / resolution
+    clip_dir = media / "videos" / "scenes" / resolution
+    reused = {}
+    for scene in order:
+        if scene not in selected:
+            try:
+                reused[scene] = reusable_render(records / f"{scene}.json", clip_dir / f"{scene}.mp4", narration)
+            except ValueError as reason:
+                raise ValueError(
+                    f"Cannot reuse {scene}: {reason}. Add it to --only, or run a full build "
+                    f"at this quality{' with --silent' if silent else ''}."
+                ) from None
     if silent:
         print("SILENT PREVIEW: estimated timings, no cloud calls, no cached audio")
     else:
         narration.generate(force=force)
-    flag, resolution = QUALITIES[quality]
     print(f"Generated files: {workspace}")
     out_dir = workspace / "out"
     out_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = out_dir / f"build-{resolution}.json"
     # A failed rebuild must not leave old timings pointing at partially replaced scenes.
     manifest_path.unlink(missing_ok=True)
-    media = workspace / "media"
+    records.mkdir(parents=True, exist_ok=True)
     temp_dir = workspace / "tmp"
     temp_dir.mkdir(exist_ok=True)
     env = dict(
@@ -130,9 +192,17 @@ def build(project: Path, quality: str, silent: bool, force: bool) -> Path:
     stale_kit = set()
     elapsed = 0.0
     for scene in order:
+        clip = clip_dir / f"{scene}.mp4"
+        clips.append(clip)
+        if scene in reused:
+            print(f"Reusing {scene} ({resolution})", flush=True)
+            timings[scene] = reused[scene]
+            continue
         log = workspace / f"media-{scene}.log"
         timing_path = media / "narration" / f"{scene}.json"
+        record_path = records / f"{scene}.json"
         timing_path.unlink(missing_ok=True)
+        record_path.unlink(missing_ok=True)
         print(f"Rendering {scene} ({resolution})", flush=True)
         with log.open("w", encoding="utf-8") as stream:
             result = subprocess.run(
@@ -142,12 +212,17 @@ def build(project: Path, quality: str, silent: bool, force: bool) -> Path:
             )
         if result.returncode:
             raise RuntimeError(f"Rendering {scene} failed; see {log}")
-        clip = media / "videos" / "scenes" / resolution / f"{scene}.mp4"
         if not clip.is_file() or not timing_path.is_file():
             raise RuntimeError(f"{scene} did not produce a video and Narrated timing record; see {log}")
         if has_audio(clip) == silent:
             raise RuntimeError(f"{scene} has an unexpected audio stream state; see {log}")
         timings[scene] = json.loads(timing_path.read_text(encoding="utf-8"))
+        # Lets a later --only build reuse this exact render at this quality.
+        record_path.write_text(json.dumps({
+            "silent": silent, "clip_sha256": file_sha256(clip), "timings": timings[scene],
+            "narration": {e["key"]: segment_fingerprint(narration, e["key"]) for e in timings[scene]},
+        }, indent=2), encoding="utf-8")
+    for scene, clip in zip(order, clips):
         # Scene-relative times become final-video times by adding the scene's start in the joined video.
         scene_starts[scene] = round(elapsed, 3)
         for event in timings[scene]:
@@ -161,7 +236,6 @@ def build(project: Path, quality: str, silent: bool, force: bool) -> Path:
                 cue["video_spoken"] = round(event["video_start"] + cue["offset"], 3)
                 cue["video_fired"] = round(elapsed + cue["fired"], 3)
         elapsed += probe_seconds(clip)
-        clips.append(clip)
     suffix = "-silent" if silent else ""
     output = out_dir / f"{project.name}-{resolution}{suffix}.mp4"
     temporary = output.with_suffix(".part.mp4")
@@ -184,7 +258,8 @@ def build(project: Path, quality: str, silent: bool, force: bool) -> Path:
         temporary.unlink(missing_ok=True)
     manifest = {
         "output": output.name, "resolution": resolution, "silent": silent,
-        "duration": duration, "order": order, "scene_starts": scene_starts, "timings": timings,
+        "duration": duration, "order": order, "reused": [s for s in order if s in reused],
+        "scene_starts": scene_starts, "timings": timings,
     }
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     flagged = [w for events in timings.values() for event in events for w in event.get("warnings", [])]
@@ -197,6 +272,8 @@ def build(project: Path, quality: str, silent: bool, force: bool) -> Path:
             "scripts/azure_narration.py from the skill into the topic folder again."
         )
     print(f"{output}\n{duration:.1f} seconds, {resolution}, {'silent preview' if silent else 'narrated'}")
+    if reused:
+        print(f"Reused {len(reused)} of {len(order)} scenes from earlier renders; run a full build before shipping.")
     return output
 
 
@@ -252,6 +329,10 @@ def main() -> int:
     builder.add_argument("--quality", choices=QUALITIES, default="high")
     builder.add_argument("--silent", action="store_true")
     builder.add_argument("--force", action="store_true")
+    builder.add_argument(
+        "--only", metavar="SCENES",
+        help="comma-separated scenes to re-render; the rest reuse their last matching render at this quality",
+    )
     reviewer = commands.add_parser("review")
     reviewer.add_argument("project", type=Path)
     reviewer.add_argument("--quality", choices=QUALITIES, default="low")
@@ -266,7 +347,9 @@ def main() -> int:
         if args.command == "build":
             if args.silent and args.force:
                 raise ValueError("--force regenerates speech and cannot be used with --silent")
-            build(project, args.quality, args.silent, args.force)
+            if args.force and args.only is not None:
+                raise ValueError("--force regenerates every clip's speech, so reused scenes would not match; drop --only")
+            build(project, args.quality, args.silent, args.force, args.only)
         else:
             review(project, args.quality, args.step)
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:

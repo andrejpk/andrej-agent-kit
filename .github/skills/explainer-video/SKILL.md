@@ -378,6 +378,24 @@ and visual polish). Ask for concrete defects, not general praise, and fix
 issues that more than one reviewer raises or that affect accuracy. Reviewers
 see stills only; check motion and timing yourself.
 
+### Fast iteration with `--only`
+
+After one full build, re-render just the scenes you changed:
+
+```powershell
+uv run python "<skill-dir>\scripts\video.py" build "<topic>" --quality low --silent --only S2AtomicTransfer,S3SafeRetry
+```
+
+Other scenes reuse their last render at the same quality and in the same
+silent or narrated mode, and the final video and build manifest are rebuilt
+from the mix (the manifest's `reused` list names them). The build stops
+before rendering if a reused scene has no matching render, its video was
+replaced, or the narration it was timed against changed; add that scene to
+`--only` or run a full build. It assumes the reused scenes' code is
+unchanged and does not notice edits to them or to shared helpers and the
+theme, so run a full build without `--only` before reviewing a final cut
+or shipping. `--only` cannot be combined with `--force`.
+
 ## 6. Generate narration and render
 
 Prefer keyless Azure CLI authentication for an existing Speech resource:
