@@ -294,9 +294,10 @@ others are relative to the scene or clip named below.
   the current helpers again.
 - `warnings` (when present) lists that segment's pacing warnings.
 
-Per-word times are not copied into the manifest. For word-level work, such
-as captions, rebuild them from the same narration the build used and add
-each segment's `video_start`:
+Per-word times are not copied into the manifest. Narrated builds already
+write `.srt` captions this way (see Captions in section 6); for other
+word-level work, rebuild the times from the same narration the build used
+and add each segment's `video_start`:
 
 ```python
 import json, sys
@@ -474,6 +475,38 @@ speech request by silently falling back. `--force` regenerates all clips
 and may incur charges again. Cache keys include the text and synthesis
 configuration; changing one segment regenerates only that segment.
 
+### Captions
+
+Narrated builds write SubRip captions, `out/<topic>-<resolution>.srt`, beside
+the MP4 by default. Pass `--no-captions` to skip them; a build without
+captions also removes a stale `.srt` from an earlier build of the same
+output. Pass `--embed-captions` to also add the captions to the MP4 as a soft
+subtitle track (`mov_text`) that viewers can switch in the player; it is off
+by default.
+
+Each cue is placed with the clip's word timings, offset by the clip's
+`video_start` in the build manifest, so an `--only` build shifts the captions
+of reused scenes along with their video; `--no-captions` and
+`--embed-captions` work the same way with `--only`. Every `[n]` pause, and
+any measured silence of 0.8 seconds or more, ends a cue. Otherwise cues
+break at sentence and clause boundaries, with at most two lines of 42
+characters, and last one to seven seconds without overlapping; a cue is
+shorter only when the next one or the end of the video comes first. The
+text is the script as written, minus pause markup such as `[0.4]`; other
+symbols, such as `x < y`, stay. Spelled-out letters such as `A P I` are
+shown as `API`. For other phonetic spellings, map the spoken words to the
+caption text in `script.py`:
+
+```python
+CAPTION_REPLACEMENTS = {"sequel server": "SQL Server"}
+```
+
+Silent previews never write captions, because their timings are estimates.
+Key mode has no measured word boundaries, so its captions spread each
+clip's words by length within the measured clip duration; the build reports
+how many clips used estimated timings. CLI mode gives the most accurate
+captions. Spot-check a few cues against the audio before publishing.
+
 The kit escapes narration as SSML. CLI mode uses the public-Azure custom
 endpoint with the Speech SDK; optional key mode uses regional REST.
 It does not use M365 browser TTS, an undocumented endpoint, or ElevenLabs.
@@ -486,7 +519,8 @@ need inspection; fix animation durations or narration where appropriate.
 Check that the joined final file has an audio stream. Review the end of
 each clip for cut-off speech.
 
-Report the path, duration, and resolution of the final MP4. Clearly label
+Report the path, duration, and resolution of the final MP4, and the path of
+its `.srt` captions unless they were disabled. Clearly label
 silent previews. State exactly what was reviewed; if you cannot listen,
 say so and name words to spot-check, especially "idempotency", "ledger",
 "debit", "credit", and "settlement". Do not claim a successful narrated

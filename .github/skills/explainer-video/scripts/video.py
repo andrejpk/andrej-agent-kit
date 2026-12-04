@@ -21,6 +21,7 @@ sys.dont_write_bytecode = True
 from azure_narration import (
     Narration, check_cli_dependencies, probe_seconds, speech_auth, speech_credentials, work_directory,
 )
+from captions import finalize, segment_cues, to_srt
 from narration_style import lint_narration
 
 QUALITIES = {"low": ("-ql", "480p15"), "medium": ("-qm", "720p30"), "high": ("-qh", "1080p60")}
@@ -149,6 +150,26 @@ def require_media_tools() -> None:
             raise ValueError(f"{name} is required on PATH; see README setup instructions")
 
 
+def write_captions(narration: Narration, order: list[str], timings: dict, path: Path, duration: float) -> int:
+    """Write SubRip captions for the joined video, placing each clip at its recorded video_start."""
+    cues, estimated = [], []
+    for scene in order:
+        for event in timings[scene]:
+            key = event["key"]
+            words, measured = narration.timed_words(key)
+            if not measured:
+                estimated.append(key)
+            cues += segment_cues(
+                narration.segments[key], words, event["seconds"],
+                event["video_start"], narration.caption_replacements,
+            )
+    cues = finalize(cues, duration)
+    path.write_bytes(to_srt(cues).encode("utf-8"))
+    if estimated:
+        print(f"Captions for {len(estimated)} clip(s) use estimated word timings (no measured word boundaries)")
+    return len(cues)
+
+
 def parse_only(value: str, order: list[str]) -> set[str]:
     scenes = {name.strip() for name in value.split(",") if name.strip()}
     if not scenes:
@@ -204,7 +225,8 @@ def reusable_render(scene: str, record_path: Path, clip: Path, narration: Narrat
     return timings
 
 
-def build(project: Path, quality: str, silent: bool, force: bool, only: str | None = None) -> Path:
+def build(project: Path, quality: str, silent: bool, force: bool, only: str | None = None,
+          captions: bool = True, embed_captions: bool = False) -> Path:
     project = project.resolve()
     workspace = work_directory(project)
     require_media_tools()
@@ -313,6 +335,10 @@ def build(project: Path, quality: str, silent: bool, force: bool, only: str | No
     suffix = "-silent" if silent else ""
     output = out_dir / f"{project.name}-{resolution}{suffix}.mp4"
     temporary = output.with_suffix(".part.mp4")
+    subtitles = output.with_suffix(".srt")
+    subtitles_part = output.with_suffix(".part.srt")
+    muxed = output.with_suffix(".subs.mp4")
+    cue_count = 0
     with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", dir=clips[0].parent, delete=False, encoding="utf-8") as stream:
         concat = Path(stream.name)
         for clip in clips:
@@ -326,10 +352,31 @@ def build(project: Path, quality: str, silent: bool, force: bool, only: str | No
         duration = probe_seconds(temporary)
         if has_audio(temporary) == silent:
             raise RuntimeError("Joined video has an unexpected audio stream state")
-        temporary.replace(output)
+        if captions and not silent:
+            cue_count = write_captions(narration, order, timings, subtitles_part, duration)
+            if embed_captions:
+                subprocess.run(
+                    ["ffmpeg", "-y", "-loglevel", "error", "-i", str(temporary), "-f", "srt",
+                     "-i", str(subtitles_part), "-map", "0", "-map", "1", "-c", "copy", "-c:s", "mov_text",
+                     "-movflags", "+faststart", str(muxed)],
+                    check=True,
+                )
+                muxed.replace(temporary)
+        # Settle the sidecar first: if it is locked, the previous video and captions stay paired.
+        if cue_count:
+            subtitles_part.replace(subtitles)
+        else:
+            subtitles.unlink(missing_ok=True)
+        try:
+            temporary.replace(output)
+        except OSError:
+            subtitles.unlink(missing_ok=True)
+            raise
     finally:
         concat.unlink(missing_ok=True)
         temporary.unlink(missing_ok=True)
+        subtitles_part.unlink(missing_ok=True)
+        muxed.unlink(missing_ok=True)
     manifest = {
         "output": output.name, "resolution": resolution, "silent": silent,
         "duration": duration, "order": order, "reused": [s for s in order if s in reused],
@@ -346,6 +393,11 @@ def build(project: Path, quality: str, silent: bool, force: bool, only: str | No
             "scripts/azure_narration.py from the skill into the topic folder again."
         )
     print(f"{output}\n{duration:.1f} seconds, {resolution}, {'silent preview' if silent else 'narrated'}")
+    if cue_count:
+        embedded = ", also embedded as a soft subtitle track" if embed_captions else ""
+        print(f"{subtitles}\n{cue_count} captions{embedded}")
+    elif silent:
+        print("No captions for a silent preview (timings are estimates)")
     if reused:
         print(f"Reused {len(reused)} of {len(order)} scenes from earlier renders; run a full build before shipping.")
     return output
@@ -407,6 +459,10 @@ def main() -> int:
         "--only", metavar="SCENES",
         help="comma-separated scenes to re-render; the rest reuse their last matching render at this quality",
     )
+    builder.add_argument("--no-captions", dest="captions", action="store_false",
+                         help="skip the .srt captions written beside narrated builds")
+    builder.add_argument("--embed-captions", action="store_true",
+                         help="also mux the captions into the MP4 as a soft subtitle track (off by default)")
     reviewer = commands.add_parser("review")
     reviewer.add_argument("project", type=Path)
     reviewer.add_argument("--quality", choices=QUALITIES, default="low")
@@ -426,7 +482,9 @@ def main() -> int:
                 raise ValueError("--force regenerates speech and cannot be used with --silent")
             if args.force and args.only is not None:
                 raise ValueError("--force regenerates every clip's speech, so reused scenes would not match; drop --only")
-            build(project, args.quality, args.silent, args.force, args.only)
+            if args.embed_captions and (args.silent or not args.captions):
+                raise ValueError("--embed-captions needs a narrated build with captions enabled")
+            build(project, args.quality, args.silent, args.force, args.only, args.captions, args.embed_captions)
         else:
             review(project, args.quality, args.step)
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:

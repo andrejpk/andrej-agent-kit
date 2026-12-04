@@ -24,6 +24,7 @@ SKILL = ROOT / ".github" / "skills" / "explainer-video"
 sys.path.insert(0, str(SKILL / "scripts"))
 
 import azure_narration as azure
+import captions
 import video
 
 
@@ -313,9 +314,20 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("cannot be used with --silent", result.stderr)
 
+    def test_cli_rejects_embedded_captions_without_narrated_captions(self):
+        project = SKILL / "examples" / "banking-transfer"
+        for flag in ("--silent", "--no-captions"):
+            with self.subTest(flag=flag):
+                result = subprocess.run(
+                    [sys.executable, str(SKILL / "scripts" / "video.py"), "build", str(project), flag, "--embed-captions"],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("--embed-captions needs a narrated build", result.stderr)
+
     def test_completed_build_joins_order_and_persists_review_manifest(self):
-        for silent in (False, True):
-            with self.subTest(silent=silent), tempfile.TemporaryDirectory(prefix="video space ") as folder:
+        for silent, captions in ((False, True), (False, False), (True, True)):
+            with self.subTest(silent=silent, captions=captions), tempfile.TemporaryDirectory(prefix="video space ") as folder:
                 project = Path(folder)
                 workspace = azure.work_directory(project)
                 media = workspace / "media"
@@ -343,10 +355,26 @@ class PackageTests(unittest.TestCase):
                     video, "Narration",
                 ) as narration, patch.object(video.subprocess, "run", side_effect=run), patch.object(
                     video, "has_audio", return_value=not silent,
-                ), patch.object(video, "probe_seconds", return_value=5.0):
-                    output = video.build(project, "low", silent, False)
+                ), patch.object(video, "probe_seconds", side_effect=lambda path: 10.0 if ".part" in path.name else 5.0), patch.object(
+                    video, "segment_fingerprint", return_value="fingerprint",
+                ):
+                    narration.return_value.segments = {"intro": "Hello [0.5] there."}
+                    narration.return_value.timed_words.return_value = ([["hello", 0.1], ["there", 1.2]], True)
+                    narration.return_value.caption_replacements = {}
+                    stale = workspace / "out" / f"{project.name}-480p15{'-silent' if silent else ''}.srt"
+                    stale.parent.mkdir(parents=True, exist_ok=True)
+                    stale.write_text("stale", encoding="utf-8")
+                    output = video.build(project, "low", silent, False, captions=captions)
                 self.assertTrue(output.is_file())
                 self.assertEqual("-silent" in output.stem, silent)
+                subtitles = output.with_suffix(".srt")
+                self.assertEqual(subtitles.exists(), captions and not silent)
+                if subtitles.exists():
+                    # Second scene starts after the first 5-second clip.
+                    self.assertIn("00:00:05,100 --> ", subtitles.read_text(encoding="utf-8"))
+                    self.assertIn("\nHello\n", subtitles.read_text(encoding="utf-8"))
+                    self.assertIn("\nthere.\n", subtitles.read_text(encoding="utf-8"))
+                self.assertFalse(list((workspace / "out").glob("*.part.*")))
                 manifest = json.loads((workspace / "out" / "build-480p15.json").read_text(encoding="utf-8"))
                 self.assertEqual(manifest["order"], ["S1", "S2"])
                 self.assertEqual(manifest["silent"], silent)
@@ -398,6 +426,60 @@ class PackageTests(unittest.TestCase):
             self.assertIsNone(stale["words_estimated"])
             self.assertEqual(out.getvalue().count("older copied explainer_kit.py"), 1)
 
+    def test_locked_outputs_never_pair_a_new_video_with_old_captions(self):
+        real_replace, real_unlink = Path.replace, Path.unlink
+        for locked, captions in ((".srt", True), (".mp4", True), (".srt", False)):
+            with self.subTest(locked=locked, captions=captions), tempfile.TemporaryDirectory() as folder:
+                project = Path(folder)
+                workspace = azure.work_directory(project)
+                clip_folder = workspace / "media" / "videos" / "scenes" / "480p15"
+                out = workspace / "out"
+                out.mkdir(parents=True)
+                output, subtitles = out / f"{project.name}-480p15.mp4", out / f"{project.name}-480p15.srt"
+                output.write_bytes(b"old-video")
+                subtitles.write_text("old-captions", encoding="utf-8")
+
+                def run(command, **kwargs):
+                    if "-m" in command:
+                        clip_folder.mkdir(parents=True, exist_ok=True)
+                        (clip_folder / "S1.mp4").write_bytes(b"fake-render")
+                        (workspace / "media" / "narration").mkdir(exist_ok=True)
+                        (workspace / "media" / "narration" / "S1.json").write_text(
+                            json.dumps([{"key": "intro", "start": 0, "seconds": 2}]), encoding="utf-8")
+                    else:
+                        Path(command[-1]).write_bytes(b"new-video")
+                    return subprocess.CompletedProcess(command, 0)
+
+                def replace(path, target):
+                    if Path(target) == (output if locked == ".mp4" else subtitles):
+                        raise PermissionError(f"{target} is locked")
+                    return real_replace(path, target)
+
+                def unlink(path, missing_ok=False):
+                    if path == (output if locked == ".mp4" else subtitles):
+                        raise PermissionError(f"{path} is locked")
+                    return real_unlink(path, missing_ok=missing_ok)
+
+                with patch.object(video, "require_media_tools"), patch.object(
+                    video.importlib.util, "find_spec", return_value=object(),
+                ), patch.object(video, "scene_order", return_value=["S1"]), patch.object(
+                    video, "Narration",
+                ) as narration, patch.object(video.subprocess, "run", side_effect=run), patch.object(
+                    video, "has_audio", return_value=True,
+                ), patch.object(video, "probe_seconds", return_value=5.0), patch.object(
+                    Path, "replace", replace,
+                ), patch.object(Path, "unlink", unlink), patch.object(video, "segment_fingerprint", return_value="fingerprint"):
+                    narration.return_value.segments = {"intro": "Hello there."}
+                    narration.return_value.timed_words.return_value = ([["hello", 0.1], ["there", 0.6]], True)
+                    narration.return_value.caption_replacements = {}
+                    with self.assertRaises(PermissionError):
+                        video.build(project, "low", False, False, captions=captions)
+                self.assertEqual(output.read_bytes(), b"old-video")
+                if locked == ".srt":
+                    self.assertEqual(subtitles.read_text(encoding="utf-8"), "old-captions")
+                else:
+                    self.assertFalse(subtitles.exists())
+
     def test_failed_rebuild_invalidates_review_manifest(self):
         with tempfile.TemporaryDirectory() as folder:
             project = Path(folder)
@@ -445,7 +527,8 @@ class OnlyBuildTests(NarrationFixture):
             return subprocess.CompletedProcess(command, 0)
         return run
 
-    def build(self, silent=True, only=None, renders=None, render_fails=False, formats=None, durations=None):
+    def build(self, silent=True, only=None, renders=None, render_fails=False, formats=None, durations=None,
+              **options):
         renders = [] if renders is None else renders
         formats = formats or {}
         durations = durations or {}
@@ -458,7 +541,7 @@ class OnlyBuildTests(NarrationFixture):
         ), patch.object(
             video, "clip_format", side_effect=lambda clip: formats.get(clip.stem, self.FORMAT),
         ), redirect_stdout(io.StringIO()):
-            video.build(self.project, "low", silent, False, only)
+            video.build(self.project, "low", silent, False, only, **options)
         return renders
 
     def manifest(self):
@@ -491,6 +574,33 @@ class OnlyBuildTests(NarrationFixture):
         self.assertTrue(event["words_estimated"])
         cue = event["cues"][0]
         self.assertEqual((cue["video_spoken"], cue["video_fired"]), (6.0, 6.1))
+
+    def test_reused_scene_captions_follow_a_longer_earlier_scene(self):
+        self.credentials()
+        narration = azure.Narration(self.project, silent=False)
+        for key, text in narration.segments.items():
+            self.seed(narration, key)
+            meta_path = narration.clip(key).with_suffix(".json")
+            words = [[w, 0.1 + 0.3 * i, 0.25, text.index(w)] for i, w in enumerate(text.split())]
+            meta_path.write_text(json.dumps({**json.loads(meta_path.read_text(encoding="utf-8")), "words": words}),
+                                 encoding="utf-8")
+        joined = f"{self.project.name}-480p15.part"
+        srt = azure.work_directory(self.project) / "out" / f"{self.project.name}-480p15.srt"
+
+        def cues():
+            stamp = lambda s: round(sum(float(p) * m for p, m in zip(s.replace(",", ".").split(":"), (3600, 60, 1))), 3)
+            blocks = [b.splitlines() for b in srt.read_text(encoding="utf-8").strip().split("\n\n")]
+            return [(*(stamp(t) for t in b[1].split(" --> ")), "\n".join(b[2:])) for b in blocks]
+
+        self.build(silent=False, durations={joined: 8.0})
+        first = cues()
+        self.assertEqual([c[0] for c in first], [0.1, 4.1])
+        # A longer fresh S1 moves the reused S2's captions by the same 1.5 s as its video_start.
+        self.build(silent=False, only="S1", durations={"S1": 5.5, joined: 9.5}, embed_captions=True)
+        self.assertEqual(self.manifest()["reused"], ["S2"])
+        self.assertEqual(cues(), [first[0], (first[1][0] + 1.5, first[1][1] + 1.5, first[1][2])])
+        self.build(silent=False, only="S2", durations={"S1": 5.5, joined: 9.5}, captions=False)
+        self.assertFalse(srt.exists())
 
     def test_failed_render_discards_previous_clip_and_record(self):
         self.build()
@@ -1014,6 +1124,108 @@ class CueSyncTests(NarrationFixture):
             "phrase": "login", "offset": round(scene._starts[4], 3),
             "fired": round(scene.now, 3), "lag": 0.3,
         }])
+
+
+class CaptionTests(unittest.TestCase):
+    def cues(self, text, words, seconds, duration=60.0, start=0.0, replacements=None):
+        return captions.finalize(captions.segment_cues(text, words, seconds, start, replacements), duration)
+
+    def test_cues_use_word_timings_offset_and_faithful_text(self):
+        text = "The A P I call times out. [0.6] Then the app retries; the bank returns the saved result."
+        spoken = azure.tokens(text.replace("[0.6]", ""))
+        words = [[w, round(0.3 * i + (0.6 if i > 6 else 0), 3)] for i, w in enumerate(spoken)]
+        cues = self.cues(text, words, 8.0, start=10.0)
+        self.assertTrue(captions.to_srt(cues).startswith("1\n00:00:10,000 --> 00:00:"))
+        joined = " ".join(line for cue in cues for line in cue.lines)
+        self.assertEqual(joined, "The API call times out. Then the app retries; the bank returns the saved result.")
+        then = next(cue for cue in cues if cue.lines[0].startswith("Then"))
+        self.assertAlmostEqual(then.start, 10.0 + 0.3 * 7 + 0.6)
+        for cue, after in zip(cues, cues[1:]):
+            self.assertLess(cue.end, after.start)
+        for cue in cues:
+            self.assertLessEqual(len(cue.lines), 2)
+            self.assertTrue(all(len(line) <= captions.MAX_LINE for line in cue.lines))
+            self.assertTrue(captions.MIN_SECONDS <= cue.end - cue.start <= captions.MAX_SECONDS)
+
+    def test_long_sentences_split_at_clauses_within_limits(self):
+        text = ("Before sending the first request, the app creates an idempotency key for this transfer, "
+                "and every retry of this same instruction uses that same key until the bank answers.")
+        words = [[w, 0.4 * i] for i, w in enumerate(azure.tokens(text))]
+        cues = self.cues(text, words, 13.0)
+        self.assertGreater(len(cues), 1)
+        self.assertTrue(cues[0].lines[-1].endswith("request,"))
+        for cue in cues:
+            self.assertTrue(all(len(line) <= captions.MAX_LINE for line in cue.lines))
+            self.assertLessEqual(cue.end - cue.start, captions.MAX_SECONDS)
+
+    def test_pauses_and_measured_silences_always_end_a_cue(self):
+        cues = self.cues("Wait [3.0] before retrying.", [["wait", 0.0], ["before", 3.4], ["retrying", 3.7]], 4.5)
+        self.assertEqual([c.lines for c in cues], [["Wait"], ["before retrying."]])
+        self.assertEqual(cues[1].start, 3.4)
+        self.assertLess(cues[0].end, 3.4)
+        words = [["one", 0.0], ["two", 0.3], ["three", 2.0], ["four", 2.3]]
+        cues = self.cues("One two three four.", words, 3.0)
+        self.assertEqual([c.lines for c in cues], [["One two"], ["three four."]])
+        self.assertEqual(cues[1].start, 2.0)
+
+    def test_last_cue_ends_with_the_video_even_below_the_minimum(self):
+        cues = self.cues("Hello there.", [["hello", 0.0], ["there", 0.4]], 1.0, duration=0.6)
+        self.assertEqual(cues[-1].end, 0.6)
+        self.assertFalse(self.cues("Late.", [["late", 0.0]], 1.0, duration=1.0, start=1.0))
+
+    def test_differently_spoken_text_takes_the_words_between_matches_within_its_phrase(self):
+        words = [["growth", 0.0], ["hit", 0.4], ["thirty", 0.7], ["percent", 1.0],
+                 ["\u043f\u0440\u0438\u0432\u0435\u0442", 2.0], ["\u043c\u0438\u0440", 2.5], ["today", 2.9]]
+        privet, mir = "\u041f\u0440\u0438\u0432\u0435\u0442", "\u043c\u0438\u0440"
+        first, second = self.cues(f"Growth hit 30% [0.5] {privet} {mir} today.", words, 3.5)
+        self.assertEqual(first.lines, ["Growth hit 30%"])
+        self.assertGreater(first.end, 1.0 + captions.LINGER)
+        self.assertEqual(second.start, 2.0)
+        # One unmatched span that crosses a pause splits at the silence, not by word count.
+        words = [["rates", 0.0], ["hit", 0.3], ["thirty", 0.6], ["percent", 0.9], ["seven", 2.5], ["more", 2.8]]
+        first, second = self.cues("Rates hit 30% [1.0] 7 more.", words, 3.5)
+        self.assertEqual(second.lines, ["7 more."])
+        self.assertEqual(second.start, 2.5)
+
+    def test_acronyms_and_replacements_span_every_word_they_replace(self):
+        cue, = self.cues("Go to W W W.", [["go", 0.0], ["to", 0.2], ["w", 0.4], ["w", 1.2], ["w", 2.0]], 3.0)
+        self.assertEqual(cue.lines, ["Go to WWW."])
+        self.assertGreater(cue.end, 2.0 + captions.LINGER)
+        words = [["use", 0.0], ["end", 0.4], ["to", 0.6], ["end", 0.8], ["checks", 1.2],
+                 ["with", 1.8], ["sequel", 2.1], ["server", 2.6]]
+        cue, = self.cues("Use end-to-end checks with sequel server.", words, 3.5,
+                         replacements={"sequel server": "SQL Server"})
+        self.assertEqual(cue.lines, ["Use end-to-end checks with SQL Server."])
+        self.assertGreater(cue.end, 2.6 + captions.LINGER)
+
+    def test_limits_hold_in_whole_milliseconds(self):
+        tied = [captions.Cue(1.0, 2.0, ["a"]), captions.Cue(1.0, 2.0, ["b"]), captions.Cue(1.0004, 1.5, ["c"])]
+        cues = captions.finalize(tied, 10.0)
+        for cue in cues:
+            self.assertEqual(cue.start * 1000, round(cue.start * 1000))
+            self.assertEqual(cue.end * 1000, round(cue.end * 1000))
+            self.assertLess(cue.start, cue.end)
+        for cue, after in zip(cues, cues[1:]):
+            self.assertLess(round(cue.end * 1000), round(after.start * 1000))
+        fast = captions.finalize([captions.Cue(0.0, 0.3, ["Go."]), captions.Cue(0.4, 0.9, ["Now."])], 5.0)
+        self.assertEqual(fast[0].end, 0.35)
+        url = "https://example.com/" + "a" * 60
+        cues = self.cues(f"See {url} now.", [["see", 0.0], *[[w, 0.5] for w in azure.tokens(url)], ["now", 3.0]], 4.0)
+        self.assertEqual("".join(line for cue in cues for line in cue.lines).replace(" ", ""), f"See{url}now.")
+        self.assertTrue(all(len(line) <= captions.MAX_LINE for cue in cues for line in cue.lines))
+
+    def test_only_pause_markup_is_removed(self):
+        text = "Check that x < y and z > 0."
+        cue, = self.cues(text, [[w, 0.3 * i] for i, w in enumerate(azure.tokens(text))], 3.0)
+        self.assertEqual(" ".join(cue.lines), text)
+
+    def test_caption_replacements_are_validated(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = Path(folder)
+            (project / "script.py").write_text(
+                "SEGMENTS = {'intro': 'Hello.'}\nCAPTION_REPLACEMENTS = {'A P I': ''}", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "CAPTION_REPLACEMENTS"):
+                azure.Narration(project, silent=True)
 
 
 class WorkspaceTests(unittest.TestCase):
