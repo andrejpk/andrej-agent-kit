@@ -119,7 +119,8 @@ machine-written: contrast framing ("isn't X, it's Y", "not just X",
 "X, not Y", "not X, but Y", "instead of"), staged run-ups, repeated
 dramatic fragments, inflated words, dashes, and more than 28 words spoken
 without a pause. A sentence end, a `[0.3]` pause, or (by default) `;`
-resets that count. `build` prints the same notes. They are advisory:
+resets that count. Every `build`, including `--only`, prints the same notes
+before rendering. They are advisory:
 reword the sentence, or keep it when the contrast corrects a misconception
 the viewer is likely to hold. If prerequisites are missing or `script.py`
 fails to load, `check` reports the style check as skipped.

@@ -537,6 +537,19 @@ class OnlyBuildTests(NarrationFixture):
             with self.assertRaisesRegex(ValueError, "no previous render"):
                 self.build(only="S2")
 
+    def test_only_build_reports_style_notes_and_survives_lint_failure(self):
+        self.build()
+        for lint, expected in [
+            ({"return_value": ["intro: flagged phrasing"]}, "flagged phrasing"),
+            ({"side_effect": RuntimeError("lint bug")}, "narration style: skipped (RuntimeError: lint bug)"),
+        ]:
+            with self.subTest(expected=expected), patch.object(video, "lint_narration", **lint), patch.object(
+                video, "say",
+            ) as say:
+                self.assertEqual(self.build(only="S2"), ["S2", "join"])
+            self.assertIn(expected, say.call_args.args[0])
+            self.assertEqual(self.manifest()["reused"], ["S1"])
+
     def test_only_rejects_reuse_across_silent_and_narrated_modes(self):
         self.build(silent=True)
         self.credentials()
