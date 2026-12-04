@@ -21,6 +21,7 @@ sys.dont_write_bytecode = True
 from azure_narration import (
     Narration, check_cli_dependencies, probe_seconds, speech_auth, speech_credentials, work_directory,
 )
+from narration_style import lint_narration
 
 QUALITIES = {"low": ("-ql", "480p15"), "medium": ("-qm", "720p30"), "high": ("-qh", "1080p60")}
 
@@ -45,6 +46,33 @@ def scene_order(project: Path) -> list[str]:
     if not set(order).issubset(classes):
         raise ValueError("Every scene in ORDER must be defined in scenes.py")
     return order
+
+
+def say(text: str) -> None:
+    """Print narration-derived text even when the console cannot encode some of its characters."""
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    print(text.encode(encoding, "backslashreplace").decode(encoding))
+
+
+def style_notes(segments: dict[str, str], pauses: dict[str, float]) -> list[str]:
+    """Advisory narration lint; a lint failure is reported, never raised."""
+    try:
+        return lint_narration(segments, pauses)
+    except Exception as exc:  # noqa: BLE001 - style notes must never block check or build
+        return [f"narration style: skipped ({type(exc).__name__}: {exc})"]
+
+
+def report_style(project: Path) -> None:
+    try:
+        narration = Narration(project, silent=True)
+    except Exception as exc:  # noqa: BLE001 - loading runs the user's script.py
+        say(f"narration style: skipped ({type(exc).__name__}: {exc})")
+        return
+    notes = style_notes(narration.segments, narration.pauses)
+    for note in notes:
+        say(note if note.startswith("narration style:") else f"STYLE: {note}")
+    if not notes:
+        say("OK: narration style (no flagged phrasing)")
 
 
 def check(project: Path) -> int:
@@ -79,6 +107,10 @@ def check(project: Path) -> int:
     except ValueError as exc:
         print(f"OPTIONAL for silent preview: {exc}")
     print("Optional: LaTeX for MathTex; Inter font for matching the default style.")
+    if missing:
+        say("narration style: skipped (fix the missing items first)")
+    else:
+        report_style(project)
     if missing:
         print("See README setup instructions. No packages were installed.")
     return 1 if missing else 0
@@ -181,6 +213,9 @@ def build(project: Path, quality: str, silent: bool, force: bool, only: str | No
     order = scene_order(project)
     selected = parse_only(only, order) if only is not None else set(order)
     narration = Narration(project, silent=silent)
+    style = style_notes(narration.segments, narration.pauses)
+    if style:
+        say(f"{len(style)} narration style note(s):\n  " + "\n  ".join(style))
     flag, resolution = QUALITIES[quality]
     media = workspace / "media"
     records = media / "renders" / resolution
@@ -377,6 +412,9 @@ def main() -> int:
     reviewer.add_argument("--quality", choices=QUALITIES, default="low")
     reviewer.add_argument("--step", type=float, default=3)
     args = parser.parse_args()
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
     project = args.project.resolve()
     try:
         if not project.is_dir():
