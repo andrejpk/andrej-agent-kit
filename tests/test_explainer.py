@@ -436,7 +436,8 @@ class OnlyBuildTests(NarrationFixture):
                 (media / "narration").mkdir(exist_ok=True)
                 key = "intro" if scene == "S1" else "retry"
                 (media / "narration" / f"{scene}.json").write_text(json.dumps([
-                    {"key": key, "start": 0, "seconds": 2, "estimated": True},
+                    {"key": key, "start": 0, "seconds": 2, "estimated": True, "words_estimated": True,
+                     "cues": [{"phrase": "retry", "offset": 0.5, "fired": 0.6, "lag": 0.1}]},
                 ]), encoding="utf-8")
             else:
                 renders.append("join")
@@ -444,15 +445,16 @@ class OnlyBuildTests(NarrationFixture):
             return subprocess.CompletedProcess(command, 0)
         return run
 
-    def build(self, silent=True, only=None, renders=None, render_fails=False, formats=None):
+    def build(self, silent=True, only=None, renders=None, render_fails=False, formats=None, durations=None):
         renders = [] if renders is None else renders
         formats = formats or {}
+        durations = durations or {}
         with patch.object(video, "require_media_tools"), patch.object(
             video.importlib.util, "find_spec", return_value=object(),
         ), patch.object(video, "scene_order", return_value=["S1", "S2"]), patch.object(
             video.subprocess, "run", side_effect=self.fake_renderer(self.project, renders, render_fails),
         ), patch.object(video, "has_audio", return_value=not silent), patch.object(
-            video, "probe_seconds", return_value=4.0,
+            video, "probe_seconds", side_effect=lambda clip: durations.get(Path(clip).stem, 4.0),
         ), patch.object(
             video, "clip_format", side_effect=lambda clip: formats.get(clip.stem, self.FORMAT),
         ), redirect_stdout(io.StringIO()):
@@ -470,6 +472,25 @@ class OnlyBuildTests(NarrationFixture):
         second = self.manifest()
         self.assertEqual(second["reused"], ["S1"])
         self.assertEqual(second["timings"], first["timings"])
+
+    def test_reused_scenes_keep_cues_and_follow_new_scene_starts(self):
+        self.build()
+        first = self.manifest()
+        self.build(only="S2")
+        self.assertEqual(
+            (self.manifest()["scene_starts"], self.manifest()["timings"]),
+            (first["scene_starts"], first["timings"]),
+        )
+        # A longer fresh S1 must move the reused S2 and its recorded cues later in the joined video.
+        self.build(only="S1", durations={"S1": 5.5})
+        manifest = self.manifest()
+        self.assertEqual(manifest["reused"], ["S2"])
+        self.assertEqual(manifest["scene_starts"], {"S1": 0.0, "S2": 5.5})
+        event = manifest["timings"]["S2"][0]
+        self.assertEqual(event["video_start"], 5.5)
+        self.assertTrue(event["words_estimated"])
+        cue = event["cues"][0]
+        self.assertEqual((cue["video_spoken"], cue["video_fired"]), (6.0, 6.1))
 
     def test_failed_render_discards_previous_clip_and_record(self):
         self.build()
