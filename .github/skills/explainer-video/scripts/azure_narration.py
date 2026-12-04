@@ -432,6 +432,12 @@ class Narration:
             raise ValueError("PAUSES maps ';' or '?' to seconds between 0 and 2")
         for text in self.segments.values():
             spoken_parts(text, self.pauses)
+        self.caption_replacements = script.get("CAPTION_REPLACEMENTS", {})
+        if not isinstance(self.caption_replacements, dict) or any(
+            not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip()
+            for k, v in self.caption_replacements.items()
+        ):
+            raise ValueError("CAPTION_REPLACEMENTS maps spoken text to nonempty caption text")
         self.auth_mode, self.endpoint = ("key", "") if self.silent else speech_auth(self.project)
         self.region = "" if self.silent or self.auth_mode == "cli" else speech_region(self.project)
 

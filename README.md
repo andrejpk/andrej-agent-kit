@@ -258,6 +258,9 @@ clips, and uses estimated narration timings.
 Output:
 `<external-workspace>\out\<topic-name>-1080p60.mp4` (or `480p15` for low quality).
 Silent previews include `-silent` in their filename.
+Narrated builds also write `<topic-name>-<resolution>.srt` captions beside the
+MP4; pass `--no-captions` to skip them or `--embed-captions` to also add them
+to the MP4 as a soft subtitle track. Silent previews have no captions.
 
 ## Package contents
 
@@ -267,6 +270,7 @@ Silent previews include `-silent` in their filename.
 | `scripts/azure_narration.py` | Azure CLI/Entra SDK and key-based REST synthesis, SSML, cache |
 | `scripts/explainer_kit.py` | Visual helpers and narration-paced Manim scenes |
 | `scripts/video.py` | Cross-platform prerequisite checks, build, review |
+| `scripts/captions.py` | SubRip captions from narration word timings |
 | `examples/banking-transfer` | Complete narration and animated scenes |
 
 For another video, copy the example folder, then edit `script.py` and
