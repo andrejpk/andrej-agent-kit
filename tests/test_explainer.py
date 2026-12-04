@@ -358,6 +358,46 @@ class PackageTests(unittest.TestCase):
                 else:
                     narration.return_value.generate.assert_called_once_with(force=False)
 
+    def test_manifest_places_cues_in_joined_video_and_marks_stale_helpers(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = Path(folder)
+            media = azure.work_directory(project) / "media"
+            records = {
+                "S1": [{"key": "intro", "start": 0, "seconds": 2, "estimated": True, "words_estimated": True,
+                        "cues": [{"phrase": "transfer", "offset": 0.5, "fired": 0.4, "lag": -0.1}]}],
+                "S2": [{"key": "retry", "start": 1.0, "seconds": 2, "estimated": True}],
+            }
+
+            def run(command, **kwargs):
+                if "-m" in command:
+                    scene = command[-1]
+                    clips = media / "videos" / "scenes" / "480p15"
+                    clips.mkdir(parents=True, exist_ok=True)
+                    (clips / f"{scene}.mp4").write_bytes(b"fake-render")
+                    (media / "narration").mkdir(exist_ok=True)
+                    (media / "narration" / f"{scene}.json").write_text(json.dumps(records[scene]), encoding="utf-8")
+                else:
+                    Path(command[-1]).write_bytes(b"fake-joined-output")
+                return subprocess.CompletedProcess(command, 0)
+
+            with patch.object(video, "require_media_tools"), patch.object(
+                video.importlib.util, "find_spec", return_value=object(),
+            ), patch.object(video, "scene_order", return_value=["S1", "S2"]), patch.object(
+                video, "Narration",
+            ), patch.object(video.subprocess, "run", side_effect=run), patch.object(
+                video, "has_audio", return_value=False,
+            ), patch.object(video, "probe_seconds", return_value=5.0), patch("sys.stdout", new=io.StringIO()) as out:
+                video.build(project, "low", True, False)
+            manifest = json.loads((media.parent / "out" / "build-480p15.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["scene_starts"], {"S1": 0.0, "S2": 5.0})
+            cue = manifest["timings"]["S1"][0]["cues"][0]
+            self.assertEqual((cue["video_spoken"], cue["video_fired"]), (0.5, 0.4))
+            stale = manifest["timings"]["S2"][0]
+            self.assertEqual(stale["video_start"], 6.0)
+            self.assertIsNone(stale["cues"])
+            self.assertIsNone(stale["words_estimated"])
+            self.assertEqual(out.getvalue().count("older copied explainer_kit.py"), 1)
+
     def test_failed_rebuild_invalidates_review_manifest(self):
         with tempfile.TemporaryDirectory() as folder:
             project = Path(folder)
@@ -374,6 +414,173 @@ class PackageTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     video.build(project, "low", True, False)
             self.assertFalse(manifest.exists())
+
+
+class OnlyBuildTests(NarrationFixture):
+    """--only reuse: render records must match the mode, clip, and cue timings of the reused scenes."""
+
+    FORMAT = {"video": "h264 854x480 @ 15/1 fps", "audio": None}
+
+    def fake_renderer(self, project, renders, render_fails=False):
+        media = azure.work_directory(project) / "media"
+        clips = media / "videos" / "scenes" / "480p15"
+
+        def run(command, **kwargs):
+            if "-m" in command:
+                scene = command[-1]
+                renders.append(scene)
+                if render_fails:
+                    return subprocess.CompletedProcess(command, 1)
+                clips.mkdir(parents=True, exist_ok=True)
+                (clips / f"{scene}.mp4").write_bytes(f"render {len(renders)}".encode())
+                (media / "narration").mkdir(exist_ok=True)
+                key = "intro" if scene == "S1" else "retry"
+                (media / "narration" / f"{scene}.json").write_text(json.dumps([
+                    {"key": key, "start": 0, "seconds": 2, "estimated": True, "words_estimated": True,
+                     "cues": [{"phrase": "retry", "offset": 0.5, "fired": 0.6, "lag": 0.1}]},
+                ]), encoding="utf-8")
+            else:
+                renders.append("join")
+                Path(command[-1]).write_bytes(b"joined")
+            return subprocess.CompletedProcess(command, 0)
+        return run
+
+    def build(self, silent=True, only=None, renders=None, render_fails=False, formats=None, durations=None):
+        renders = [] if renders is None else renders
+        formats = formats or {}
+        durations = durations or {}
+        with patch.object(video, "require_media_tools"), patch.object(
+            video.importlib.util, "find_spec", return_value=object(),
+        ), patch.object(video, "scene_order", return_value=["S1", "S2"]), patch.object(
+            video.subprocess, "run", side_effect=self.fake_renderer(self.project, renders, render_fails),
+        ), patch.object(video, "has_audio", return_value=not silent), patch.object(
+            video, "probe_seconds", side_effect=lambda clip: durations.get(Path(clip).stem, 4.0),
+        ), patch.object(
+            video, "clip_format", side_effect=lambda clip: formats.get(clip.stem, self.FORMAT),
+        ), redirect_stdout(io.StringIO()):
+            video.build(self.project, "low", silent, False, only)
+        return renders
+
+    def manifest(self):
+        path = azure.work_directory(self.project) / "out" / "build-480p15.json"
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def test_only_renders_selected_scenes_and_reuses_recorded_timings(self):
+        self.build()
+        first = self.manifest()
+        self.assertEqual(self.build(only="S2"), ["S2", "join"])
+        second = self.manifest()
+        self.assertEqual(second["reused"], ["S1"])
+        self.assertEqual(second["timings"], first["timings"])
+
+    def test_reused_scenes_keep_cues_and_follow_new_scene_starts(self):
+        self.build()
+        first = self.manifest()
+        self.build(only="S2")
+        self.assertEqual(
+            (self.manifest()["scene_starts"], self.manifest()["timings"]),
+            (first["scene_starts"], first["timings"]),
+        )
+        # A longer fresh S1 must move the reused S2 and its recorded cues later in the joined video.
+        self.build(only="S1", durations={"S1": 5.5})
+        manifest = self.manifest()
+        self.assertEqual(manifest["reused"], ["S2"])
+        self.assertEqual(manifest["scene_starts"], {"S1": 0.0, "S2": 5.5})
+        event = manifest["timings"]["S2"][0]
+        self.assertEqual(event["video_start"], 5.5)
+        self.assertTrue(event["words_estimated"])
+        cue = event["cues"][0]
+        self.assertEqual((cue["video_spoken"], cue["video_fired"]), (6.0, 6.1))
+
+    def test_failed_render_discards_previous_clip_and_record(self):
+        self.build()
+        media = azure.work_directory(self.project) / "media"
+        with self.assertRaisesRegex(RuntimeError, "Rendering S2 failed"):
+            self.build(only="S2", render_fails=True)
+        self.assertFalse((media / "videos" / "scenes" / "480p15" / "S2.mp4").exists())
+        self.assertFalse((media / "renders" / "480p15" / "S2.json").exists())
+        with self.assertRaisesRegex(ValueError, "Cannot reuse S2: no previous render"):
+            self.build(only="S1")
+
+    def test_mismatched_reused_clip_format_stops_before_join(self):
+        self.build()
+        renders = []
+        other = {**self.FORMAT, "video": "h264 854x480 @ 30/1 fps"}
+        with self.assertRaisesRegex(RuntimeError, "S1 clip is h264 854x480 @ 30/1 fps"):
+            self.build(only="S2", renders=renders, formats={"S1": other})
+        self.assertNotIn("join", renders)
+
+    def test_reuse_requires_exact_scene_name(self):
+        self.build()
+        record = azure.work_directory(self.project) / "media" / "renders" / "480p15" / "S1.json"
+        data = json.loads(record.read_text(encoding="utf-8"))
+        record.write_text(json.dumps({**data, "scene": "s1"}), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Cannot reuse S1: its render was recorded as s1"):
+            self.build(only="S2")
+
+    def test_only_rejects_stale_reuse_before_rendering(self):
+        clip = azure.work_directory(self.project) / "media" / "videos" / "scenes" / "480p15" / "S1.mp4"
+        edited = {"intro": "A transfer can be retried safely.", "retry": "Return the saved result."}
+        for message, change in [
+            ("video was replaced", lambda: clip.write_bytes(b"edited")),
+            ("narration 'intro' changed", lambda: self.write_script(segments=edited)),
+        ]:
+            with self.subTest(message=message):
+                self.write_script()
+                self.build()
+                change()
+                renders = []
+                with self.assertRaisesRegex(ValueError, message):
+                    self.build(only="S2", renders=renders)
+                self.assertEqual(renders, [])
+        with patch.object(video, "QUALITIES", {"low": ("-ql", "720p30")}):
+            with self.assertRaisesRegex(ValueError, "no previous render"):
+                self.build(only="S2")
+
+    def test_only_rejects_reuse_across_silent_and_narrated_modes(self):
+        self.build(silent=True)
+        self.credentials()
+        with self.assertRaisesRegex(ValueError, "last render at this quality was silent"):
+            self.build(silent=False, only="S2")
+
+    def test_fingerprint_follows_cue_timings_across_word_cache_formats(self):
+        self.credentials()
+        narration = azure.Narration(self.project, silent=False)
+        self.seed(narration)
+        meta_path = narration.clip("intro").with_suffix(".json")
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+
+        def fingerprint(words):
+            meta_path.write_text(json.dumps({**meta, "words": words}), encoding="utf-8")
+            return video.segment_fingerprint(narration, "intro")
+
+        starts = [0.05, 0.2, 0.6, 0.8, 0.9]
+        spoken = ["A", "transfer", "can", "be", "retried."]
+        estimated = fingerprint(None)
+        legacy = fingerprint([[w, t] for w, t in zip(spoken, starts)])
+        current = fingerprint([[w, t, 0.1, i * 10] for i, (w, t) in enumerate(zip(spoken, starts))])
+        shifted = fingerprint([[w, t + 0.3, 0.1, i * 10] for i, (w, t) in enumerate(zip(spoken, starts))])
+        self.assertIsNotNone(estimated)
+        self.assertEqual(legacy, current)
+        self.assertNotEqual(legacy, estimated)
+        self.assertNotEqual(shifted, current)
+        narration.clip("intro").write_bytes(b"other-audio")
+        self.assertIsNone(video.segment_fingerprint(narration, "intro"))
+        self.assertIsNone(video.segment_fingerprint(narration, "retry"))
+
+    def test_only_argument_validation(self):
+        with self.assertRaisesRegex(ValueError, "not in ORDER: Nope"):
+            video.parse_only("S1,Nope", ["S1", "S2"])
+        with self.assertRaisesRegex(ValueError, "at least one scene"):
+            video.parse_only(" , ", ["S1", "S2"])
+        self.assertEqual(video.parse_only(" S2 ,S1,S2", ["S1", "S2"]), {"S1", "S2"})
+        result = subprocess.run(
+            [sys.executable, str(SKILL / "scripts" / "video.py"), "build",
+             str(SKILL / "examples" / "banking-transfer"), "--force", "--only", "S3SafeRetry"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("drop --only", result.stderr)
 
 
 class CliSpeechTests(NarrationFixture):
@@ -691,6 +898,30 @@ class CueSyncTests(NarrationFixture):
             self.assertEqual(scene.cue("login"), scene._starts[4])
             with self.assertRaisesRegex(ValueError, "narration order"):
                 scene.cue("wait")
+
+    @unittest.skipUnless(importlib.util.find_spec("manim"), "Manim is not installed")
+    def test_at_records_spoken_offset_fired_time_and_lag(self):
+        with patch.dict(os.environ, ORIGINAL_ENV):
+            import explainer_kit
+
+        class Probe(explainer_kit.Narrated):
+            now = 2.0
+
+        self.write_script(segments={"intro": "Wait\u2014continue to the login screen."})
+        scene = object.__new__(Probe)
+        scene.narration = azure.Narration(self.project, silent=True)
+        scene._events, scene._pending_warnings, scene._cursor = [], [], 0
+        scene._t0 = scene._dur = scene._slide_start = 0.0
+        scene._spoken_on_slide = False
+        scene.say("intro")
+        scene.now = 2.0 + scene._starts[4] + 0.3
+        scene.at("login")
+        event = scene._events[0]
+        self.assertTrue(event["words_estimated"])
+        self.assertEqual(event["cues"], [{
+            "phrase": "login", "offset": round(scene._starts[4], 3),
+            "fired": round(scene.now, 3), "lag": 0.3,
+        }])
 
 
 class WorkspaceTests(unittest.TestCase):

@@ -208,7 +208,7 @@ class Narrated(Scene):
         self._spoken_on_slide = True
         event = {
             "key": key, "start": self._t0, "seconds": self._dur,
-            "estimated": self.narration.silent,
+            "estimated": self.narration.silent, "words_estimated": not measured, "cues": [],
         }
         if self._pending_warnings:
             event["warnings"] = self._pending_warnings
@@ -244,6 +244,10 @@ class Narrated(Scene):
         self._last_cue = self._t0 + start
         if rest > 1 / config.frame_rate:
             self.wait(rest)
+        self._events[-1]["cues"].append({
+            "phrase": phrase, "offset": round(start, 3), "fired": round(self.now, 3),
+            "lag": round(self.now - self._t0 - start, 3),
+        })
 
     def until(self, frac: float) -> None:
         if not 0 <= frac <= 1:

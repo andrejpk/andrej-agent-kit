@@ -234,9 +234,92 @@ them after the build. Respond to each one rather than ignoring it:
   expected for every clip. In CLI mode, rebuild with `--force` to regenerate
   speech, and check the frames around that clip's cues if it persists.
 
-After a build, `<external-workspace>/out/build-<resolution>.json` lists every
-segment's start time (relative to its scene) and length. Review frames with
-a contact sheet, for example:
+### Build manifest
+
+Each build writes `<external-workspace>/out/build-<resolution>.json`. Times
+are seconds; `video_*` fields are positions in the joined video, and the
+others are relative to the scene or clip named below.
+
+```json
+{
+  "output": "banking-transfer-480p15-silent.mp4", "resolution": "480p15",
+  "silent": true, "duration": 137.6, "order": ["S1UncertainOutcome", "..."],
+  "scene_starts": {"S1UncertainOutcome": 0.0, "S2AtomicTransfer": 32.467},
+  "timings": {"S1UncertainOutcome": [{
+    "key": "lost_response", "start": 15.4, "seconds": 16.0, "video_start": 15.4,
+    "estimated": true, "words_estimated": true,
+    "cues": [{"phrase": "the response", "offset": 2.617, "fired": 18.467,
+              "lag": 0.45, "video_spoken": 18.017, "video_fired": 18.467}],
+    "warnings": []
+  }]}
+}
+```
+
+- `scene_starts`: where each scene begins in the joined video. Add it to
+  any scene-relative time, including the `@<seconds>` in pacing warnings.
+- Each `timings[scene]` entry is one `say()` segment: `start` (scene
+  time), `seconds` (clip length), and `video_start`. `estimated` means the
+  clip length is estimated (silent preview); `words_estimated` means its word
+  and cue times are estimated (silent preview or key mode).
+- Each `cues` entry is one `at()` call: `offset` is when the narrator starts
+  the phrase, relative to the clip; `fired` is the scene time `at()`
+  returned, which is when the cued visual starts if its animation follows
+  immediately; `video_spoken` and `video_fired` are the same two moments
+  in the joined video. `lag` is `fired` minus spoken time: about `-0.1` (the
+  default lead) when on time, positive when `at()` returned after the words
+  started.
+- `cues` is `null` (not recorded, unlike `[]` for none) when a topic uses
+  an older copied `explainer_kit.py`; the build prints a warning to copy
+  the current helpers again.
+- `warnings` (when present) lists that segment's pacing warnings.
+
+Per-word times are not copied into the manifest. For word-level work, such
+as captions, rebuild them from the same narration the build used and add
+each segment's `video_start`:
+
+```python
+import json, sys
+from pathlib import Path
+sys.path.insert(0, r"<skill-dir>\scripts")  # or the topic folder, if the helpers are copied there
+from azure_narration import Narration
+
+topic = Path(r"<topic>")
+manifest = json.loads(Path(r"<external-workspace>\out\build-1080p60.json").read_text(encoding="utf-8"))
+narration = Narration(topic, silent=manifest["silent"])
+for scene in manifest["order"]:
+    for event in manifest["timings"][scene]:
+        words, measured = narration.timed_words(event["key"])
+        for token, seconds in words:
+            print(f"{event['video_start'] + seconds:8.3f} {token}")
+```
+
+`timed_words` returns case-folded tokens (punctuation removed) in spoken
+order, so take display text from `script.py`. For a narrated build, run
+this with the same `script.py`, `.env` settings,
+and audio cache as that build; if the narration was regenerated or its
+settings changed since, rebuild first so the word offsets match the audio.
+
+Use the manifest in review: list every cue with its lag, jump the player
+to a `video_spoken` time to check a beat, and extract stills just after
+cues fire to give a judge panel the moment each visual lands:
+
+```powershell
+$ws = "<external-workspace>"
+$m = Get-Content "$ws\out\build-480p15.json" -Raw | ConvertFrom-Json
+$cues = foreach ($s in $m.order) { foreach ($e in $m.timings.$s) { foreach ($c in $e.cues) { $c } } }
+$cues | Format-Table video_spoken, lag, phrase
+New-Item -ItemType Directory -Force "$ws\review" | Out-Null
+$i = 0
+foreach ($c in $cues) {
+  $i++
+  ffmpeg -y -loglevel error -ss ($c.video_fired + 1) -i "$ws\out\$($m.output)" -frames:v 1 ("$ws\review\cue{0:D2}.png" -f $i)
+}
+```
+
+Silent previews estimate every time, so treat cue times from them as
+approximate; re-check lag after a CLI-mode narrated build.
+
+Review frames with a contact sheet, for example:
 
 ```powershell
 ffmpeg -i out.mp4 -vf "fps=1/5,scale=427:-1,tile=4x4" sheet%02d.png
@@ -294,6 +377,24 @@ focus (for example clarity for a newcomer, accuracy against the sources,
 and visual polish). Ask for concrete defects, not general praise, and fix
 issues that more than one reviewer raises or that affect accuracy. Reviewers
 see stills only; check motion and timing yourself.
+
+### Fast iteration with `--only`
+
+After one full build, re-render just the scenes you changed:
+
+```powershell
+uv run python "<skill-dir>\scripts\video.py" build "<topic>" --quality low --silent --only S2AtomicTransfer,S3SafeRetry
+```
+
+Other scenes reuse their last render at the same quality and in the same
+silent or narrated mode, and the final video and build manifest are rebuilt
+from the mix (the manifest's `reused` list names them). The build stops
+before rendering if a reused scene has no matching render, its video was
+replaced, or the narration it was timed against changed; add that scene to
+`--only` or run a full build. It assumes the reused scenes' code is
+unchanged and does not notice edits to them or to shared helpers and the
+theme, so run a full build without `--only` before reviewing a final cut
+or shipping. `--only` cannot be combined with `--force`.
 
 ## 6. Generate narration and render
 
